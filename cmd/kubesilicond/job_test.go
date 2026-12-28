@@ -155,3 +155,36 @@ func TestKillStaleIgnoresPgidFromBeforeBoot(t *testing.T) {
 		t.Fatal("group of this boot not killed")
 	}
 }
+
+// scriptGroup starts a process group and records it as the script of the job in dir. The channel
+// closes when it ends.
+func scriptGroup(t *testing.T, dir string) <-chan struct{} {
+	t.Helper()
+	c := exec.Command("sleep", "60")
+	c.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := c.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Process.Kill() })
+	os.MkdirAll(dir, 0o755)
+	if err := os.WriteFile(filepath.Join(dir, "pgid"), []byte(strconv.Itoa(c.Process.Pid)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ended := make(chan struct{})
+	go func() { c.Wait(); close(ended) }()
+	return ended
+}
+
+// The file of a job that ended days ago holds a number that another program may have by now.
+func TestKillStaleIgnoresAReusedPid(t *testing.T) {
+	dir := t.TempDir()
+	ended := scriptGroup(t, dir)
+	before := time.Now().Add(-time.Minute) // written before this process started, after the boot
+	os.Chtimes(filepath.Join(dir, "pgid"), before, before)
+	killStale(dir)
+	select {
+	case <-ended:
+		t.Fatal("killed a group that started after the file was written")
+	case <-time.After(200 * time.Millisecond):
+	}
+}

@@ -18,6 +18,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/dynamic/fake"
 	ktest "k8s.io/client-go/testing"
@@ -535,5 +536,52 @@ func TestSyncDNSWaitsWhenTheServiceCannotBeRead(t *testing.T) {
 	}
 	if n := patches(d.c, "services") + patches(d.c, "endpointslices"); n != 0 {
 		t.Errorf("%d patches", n)
+	}
+}
+
+// A runner that was killed cannot take its script along: whoever ends the job has to.
+func TestReconcileJobEndsAScriptWithoutRunner(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		spec map[string]any
+		end  func(dynamic.ResourceInterface) error
+	}{
+		{name: "gives up", spec: map[string]any{"script": "x", "backoffLimit": int64(0)}},
+		{name: "cancelled", spec: map[string]any{"script": "x"}, end: func(api dynamic.ResourceInterface) error {
+			_, err := api.Patch(context.Background(), "j", types.MergePatchType, []byte(`{"spec":{"running":false}}`), metav1.PatchOptions{})
+			return err
+		}},
+		{name: "deleted", spec: map[string]any{"script": "x"}, end: func(api dynamic.ResourceInterface) error {
+			return api.Delete(context.Background(), "j", metav1.DeleteOptions{})
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			d, api, dir := jobFixture(t, c.spec, deadProc(t))
+			reconcile(t, d)
+			ended := scriptGroup(t, dir)
+			if c.end != nil {
+				if err := c.end(api); err != nil {
+					t.Fatal(err)
+				}
+			}
+			reconcile(t, d)
+			select {
+			case <-ended:
+			case <-time.After(3 * time.Second):
+				t.Error("the script is still running")
+			}
+		})
+	}
+}
+
+// The same for a job that was deleted while the daemon was down.
+func TestCleanupJobsEndsAScriptWithoutRunner(t *testing.T) {
+	d, _, dir := jobFixture(t, map[string]any{"script": "x"}, nil)
+	ended := scriptGroup(t, dir)
+	d.cleanupJobs(d.jstore) // empty
+	select {
+	case <-ended:
+	case <-time.After(3 * time.Second):
+		t.Error("the script is still running")
 	}
 }
