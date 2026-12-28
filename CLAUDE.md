@@ -13,6 +13,7 @@ is a symlink to it. Keep it short and current: update "Recently changed" at the 
 |---|---|
 | `make check` | gofmt, `go vet`, `go test -race`. Run it before every commit |
 | `make bin/kubesilicond bin/kubesilicon` | build; the daemon is ad-hoc signed with `hack/vz.entitlements` |
+| `make dist TAG=<tag>` | what a release carries, in `bin/dist`; the release workflow runs it |
 | `hack/e2e.sh` | full VM cycle; needs a real Mac, a `kubesilicon` context and `qemu-img` |
 | `hack/e2e-job.sh <ctx>` | SiliconJob cycle; needs a `kubesilicond` already running |
 | `make install CTX=<ctx>` | copies the daemon to `~/.kubesilicon/bin` and loads a LaunchAgent |
@@ -50,8 +51,9 @@ cluster:
 
 | Path | |
 |---|---|
-| `vms/<ns>_<name>/` | `pid`, `vmexit` (`shutdown`/`error`), `dead`, `restarts`, `mac`, `uid`, `disk.raw`, `seed.iso`, `console.log`, `launcher.log`, `console.sock` |
-| `jobs/<ns>_<name>/` | `spec.json`, `pid`, `pgid`, `mem`, `exit`, `job.log`, `uid`; `venv/` and `work/` while it runs, `profile.sb` for the sandbox |
+| `cluster` | UID of `kube-system`; the daemon refuses the state of another cluster |
+| `vms/<ns>_<name>/` | `pid`, `vmexit` (`shutdown`, `error` or `error: <reason>`), `dead`, `restarts`, `mac`, `uid`, `disk.raw`, `seed.iso`, `console.log`, `launcher.log`, `console.sock` |
+| `jobs/<ns>_<name>/` | `spec.json`, `pid`, `pgid`, `mem`, `exit`, `job.log`, `uid`, `work/`; `venv/` while it runs, `profile.sb` for the sandbox |
 | `images/`, `cache/` | local disk sources, downloaded images |
 
 ## Two agents, one repo
@@ -67,6 +69,11 @@ cluster:
 
 ## Recently changed
 
+- 2026-12-28: the state directory is tied to one cluster, so a daemon on another one no longer deletes
+  disks (needs the new rule in `config/rbac/daemon.yaml`); a missing CRD stops the daemon; the
+  EndpointSlice follows `Ready`; a launcher that cannot start says why in the status; deleting a VM
+  ends its download; the job's work dir is opened through `os.Root` and never resolved again, because
+  a leftover process can replace it with a link; releases carry binaries built for macOS 13.
 - 2026-11-27: the daemon takes an `flock` on `~/.kubesilicon/lock`, so a second one exits instead of
   spawning a launcher for the same VM; a VM whose launcher died goes through `exited()` after a
   daemon restart, so `restartPolicy` is not bypassed; a pass keeps the status it wrote, so
