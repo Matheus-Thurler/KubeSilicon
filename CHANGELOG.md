@@ -1,5 +1,41 @@
 # Changelog
 
+## [0.6.0](https://github.com/Matheus-Thurler/KubeSilicon/compare/v0.5.1...v0.6.0) (2026-12-28)
+
+
+### Features
+
+* **cli:** -version on the client and the daemon ([811129c](https://github.com/Matheus-Thurler/KubeSilicon/commit/811129c60daa67fd0346fe50e2f4eece1ef66849))
+* releases carry binaries, the CRDs and a Homebrew formula ([15e1a49](https://github.com/Matheus-Thurler/KubeSilicon/commit/15e1a4998615d58ff49b19d7644e59599c242d51))
+
+
+### Bug Fixes
+
+* **deps:** go 1.27.5 and x/net 0.65 close the known vulnerabilities ([801f053](https://github.com/Matheus-Thurler/KubeSilicon/commit/801f0537e54ff0a8ad8f30e4b6d0287644996ca7))
+* **deps:** go 1.27.5 and x/net 0.65 close the known vulnerabilities ([cf32be2](https://github.com/Matheus-Thurler/KubeSilicon/commit/cf32be26a5dea0652e2cb1b50ac640cf6a8a14be))
+* **job:** a finished job is not run again and frees its processes ([f550bdd](https://github.com/Matheus-Thurler/KubeSilicon/commit/f550bdd288a08a6f46f371cdd6f820c5942c6152))
+* **job:** a job that just succeeded is not run again ([cd58903](https://github.com/Matheus-Thurler/KubeSilicon/commit/cd589033a8f25c7f1d275a2339bff8e75cf1849b))
+* **job:** a leftover process cannot redirect the work dir of the next job ([02974ed](https://github.com/Matheus-Thurler/KubeSilicon/commit/02974ed58c9b49f6d788bec463fb53da6787295f))
+* **job:** a read-only directory left by a script does not block its job ([605eb7c](https://github.com/Matheus-Thurler/KubeSilicon/commit/605eb7c109fbbb45c4cb5d2a43001dc23d7ef622))
+* **job:** a script whose runner was killed ends with its job ([335d288](https://github.com/Matheus-Thurler/KubeSilicon/commit/335d2889f8e4efecfa14f6607e8ecfdf8a3c5860))
+* **job:** an output behind an absolute link inside the work dir is sent ([43eb182](https://github.com/Matheus-Thurler/KubeSilicon/commit/43eb1820c6b549ac96cc05935a5cad4d73479ece))
+* **job:** an output cannot send a file from outside the work dir ([b038db3](https://github.com/Matheus-Thurler/KubeSilicon/commit/b038db341617a6f3a526319a9ccdbf0fa72f0271))
+* **job:** jobs run with a relative -root ([82fd999](https://github.com/Matheus-Thurler/KubeSilicon/commit/82fd9996b984b5eee6c05042151e5c030740c566))
+* **job:** keep a job inside its work dir ([520a3bd](https://github.com/Matheus-Thurler/KubeSilicon/commit/520a3bd150ecd098703b0e4ac7938fec5bbe243c))
+* **job:** nothing of a job is left running when it ends ([d1d2aaf](https://github.com/Matheus-Thurler/KubeSilicon/commit/d1d2aaf06758f332444a9d169ef770994b62caa8))
+* **job:** the sandbox hides terminals and the user's temporary files ([30b3d24](https://github.com/Matheus-Thurler/KubeSilicon/commit/30b3d24d6fed9bea00f8357a3f85f80c01545750))
+* make rebuilds the binaries after a dependency update ([cbb6d64](https://github.com/Matheus-Thurler/KubeSilicon/commit/cbb6d640b287e623bc10906575f37b68f914fe89))
+* **vm:** a cluster recreated under a running daemon does not cost its VM disks ([c3efdc8](https://github.com/Matheus-Thurler/KubeSilicon/commit/c3efdc8fa3dd56aea89e9cf05df74054bd70bd72))
+* **vm:** a daemon on another cluster no longer deletes VM disks ([ac70559](https://github.com/Matheus-Thurler/KubeSilicon/commit/ac705597ad82ed194c7c723aed515b25f91bb8a2))
+* **vm:** a daemon on another cluster no longer deletes VM disks ([bdb8ba6](https://github.com/Matheus-Thurler/KubeSilicon/commit/bdb8ba6cb6bd7e9bc0a6ab6ce48b22607a00d7b3))
+* **vm:** a VM no longer takes over a Service with its name ([a70ddca](https://github.com/Matheus-Thurler/KubeSilicon/commit/a70ddcadcaf04c7c95568f7d7b7040d8791e5cf1))
+* **vm:** a VM that cannot be provisioned is retried every 30 s, not non-stop ([007ff69](https://github.com/Matheus-Thurler/KubeSilicon/commit/007ff69c122c649b436b598da6f4c73080430b16))
+* **vm:** an endpoint left on someone else's Service is removed ([cedbee8](https://github.com/Matheus-Thurler/KubeSilicon/commit/cedbee879bc507cf30627ac85700eda426566bcc))
+* **vm:** deleting or stopping a VM ends its image download ([018b321](https://github.com/Matheus-Thurler/KubeSilicon/commit/018b321cd4fba6a071f5f03b36dd9e1512cfe202))
+* **vm:** spec.disk.sha256 cannot be bypassed through the image cache ([516c554](https://github.com/Matheus-Thurler/KubeSilicon/commit/516c554f641898a15c4665ac3ee5d026d78a55dd))
+* **vm:** the daemon stops with a clear error when the CRDs are missing ([ef06762](https://github.com/Matheus-Thurler/KubeSilicon/commit/ef06762af739e15e1f89125eee92f8664ac0b082))
+* **vm:** the status says why a VM did not start ([73717f8](https://github.com/Matheus-Thurler/KubeSilicon/commit/73717f861ed029d24192f6a2c7db33430adbbe3f))
+
 ## [0.5.1](https://github.com/Matheus-Thurler/KubeSilicon/compare/v0.5.0...v0.5.1) (2026-11-27)
 
 
