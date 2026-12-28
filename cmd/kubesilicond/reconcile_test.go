@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -14,6 +15,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/dynamic/fake"
+	ktest "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
 )
 
@@ -206,6 +208,49 @@ func TestReconcileVMRepublishesDNS(t *testing.T) {
 	for _, r := range []string{"services", "endpointslices"} {
 		if n := patches(d.c, r); n != 2 {
 			t.Errorf("%d patches on %s, want one per pass", n, r)
+		}
+	}
+}
+
+// A Service of the user that happens to have the VM's name keeps its selector, and gets no slice:
+// one would send part of its traffic to the VM.
+func TestSyncDNSLeavesServiceOfSomeoneElse(t *testing.T) {
+	d, api, _ := vmFixture(t, map[string]any{"running": true})
+	svc := &unstructured.Unstructured{Object: map[string]any{"apiVersion": "v1", "kind": "Service",
+		"metadata": map[string]any{"name": "v", "namespace": "default"},
+		"spec":     map[string]any{"selector": map[string]any{"app": "db"}}}}
+	if err := d.c.(*fake.FakeDynamicClient).Tracker().Create(svcGVR, svc, "default"); err != nil {
+		t.Fatal(err)
+	}
+	u, _ := api.Get(context.Background(), "v", metav1.GetOptions{})
+	if err := d.syncDNS(context.Background(), u, "192.168.64.9", true); err == nil {
+		t.Error("no error for a Service of someone else")
+	}
+	if n := patches(d.c, "services") + patches(d.c, "endpointslices"); n != 0 {
+		t.Errorf("%d patches", n)
+	}
+	svc.SetOwnerReferences([]metav1.OwnerReference{{Kind: "SiliconVM", Name: "v", UID: "older"}}) // the VM was recreated
+	if err := d.c.(*fake.FakeDynamicClient).Tracker().Update(svcGVR, svc, "default"); err != nil {
+		t.Fatal(err)
+	}
+	d.syncDNS(context.Background(), u, "192.168.64.9", true)
+	if n := patches(d.c, "services"); n != 1 {
+		t.Errorf("own Service: %d patches, want 1", n)
+	}
+}
+
+// Kubernetes sends traffic to ready endpoints only, so the slice has to say what the VM's Ready says.
+func TestSyncDNSFollowsReady(t *testing.T) {
+	for _, ready := range []bool{true, false} {
+		d, api, _ := vmFixture(t, map[string]any{"running": true})
+		u, _ := api.Get(context.Background(), "v", metav1.GetOptions{})
+		d.syncDNS(context.Background(), u, "192.168.64.9", ready)
+		for _, a := range d.c.(*fake.FakeDynamicClient).Actions() {
+			if p, ok := a.(ktest.PatchAction); ok && a.GetResource() == sliceGVR {
+				if want := fmt.Sprintf(`"ready":%t`, ready); !strings.Contains(string(p.GetPatch()), want) {
+					t.Errorf("want %s in %s", want, p.GetPatch())
+				}
+			}
 		}
 	}
 }

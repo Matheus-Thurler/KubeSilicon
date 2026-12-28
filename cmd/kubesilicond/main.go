@@ -363,7 +363,7 @@ func (d *daemon) setStatus(ctx context.Context, api dynamic.ResourceInterface, u
 	// does not stop the status, because DNS is not what makes the VM Ready.
 	// ponytail: two applies per pass, one Mac and a few VMs. A fleet would watch the Service
 	// instead, or remember the last applied IP and re-check on a timer.
-	if err := d.syncDNS(ctx, u, ip); err != nil {
+	if err := d.syncDNS(ctx, u, ip, ready); err != nil {
 		log.Printf("%s/%s: publish DNS: %v", u.GetNamespace(), u.GetName(), err)
 	}
 	if reflect.DeepEqual(st, cur) {
