@@ -14,6 +14,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/Matheus-Thurler/kubesilicon/internal/artifact"
 )
 
 // Disk creates dest (raw) from src: an http(s) URL, or a local file under localDir (qcow2 or raw).
@@ -106,7 +108,7 @@ func fetch(url, sum, cacheDir string) (string, error) {
 	if _, err := os.Stat(p); err == nil {
 		return p, nil
 	}
-	shown, _, _ := strings.Cut(url, "?") // a presigned URL keeps its signature in the query
+	shown := artifact.Redact(url)
 	resp, err := client.Get(url)
 	if err != nil {
 		var ue *neturl.Error
