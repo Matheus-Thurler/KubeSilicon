@@ -251,11 +251,23 @@ wait:
 	}
 	for _, o := range s.Outputs {
 		say("output %s", o.Path)
-		if err := artifact.Upload(ctx, root, o.Path, o.URL); err != nil {
+		if err := artifact.Upload(ctx, root, inside(work, o.Path), o.URL); err != nil {
 			return end(ctx, terminated.Load(), 1, "output: "+err.Error())
 		}
 	}
 	return 0, "done"
+}
+
+// inside names an output by where it really is, when it is behind a link that stays in the work dir:
+// os.Root refuses an absolute link wherever it points. It only picks the name. What is opened is
+// still up to the os.Root, so a script that changes the link meanwhile gains nothing.
+func inside(work, name string) string {
+	if p, err := filepath.EvalSymlinks(filepath.Join(work, name)); err == nil {
+		if rel, err := filepath.Rel(work, p); err == nil && filepath.IsLocal(rel) {
+			return rel
+		}
+	}
+	return name
 }
 
 // removeTree is os.RemoveAll that also gets rid of the read-only directories a script left. It goes

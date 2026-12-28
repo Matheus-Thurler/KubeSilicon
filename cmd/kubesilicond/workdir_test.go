@@ -47,6 +47,21 @@ func TestExecJobDoesNotFollowAPlantedWorkDir(t *testing.T) {
 	}
 }
 
+// Training code links "last" to its newest checkpoint by absolute path. os.Root refuses such a link
+// even when it stays inside.
+func TestExecJobSendsAnOutputBehindAnAbsoluteLink(t *testing.T) {
+	dir := t.TempDir()
+	shellAsPython(t)
+	var sent []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { sent, _ = io.ReadAll(r.Body) }))
+	defer srv.Close()
+	spec := `{"python":"3.12","script":"mkdir step1 && echo weights >step1/m && ln -s \"$PWD/step1\" last","timeoutSeconds":30,"outputs":[{"path":"last/m","url":"` + srv.URL + `"}]}`
+	os.WriteFile(filepath.Join(dir, "spec.json"), []byte(spec), 0o600)
+	if code, msg := execJob(dir); code != 0 || string(sent) != "weights\n" {
+		t.Errorf("%d %s, sent %q", code, msg, sent)
+	}
+}
+
 // readOnlyDir leaves a directory in dir/work that RemoveAll cannot empty, and a link out of it.
 func readOnlyDir(t *testing.T, dir string) (outside string) {
 	t.Helper()
