@@ -6,7 +6,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"syscall"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 // Real sandbox-exec: write inside works, write outside and read of a secret are denied.
@@ -93,6 +96,40 @@ func TestProfileBlocksEscapes(t *testing.T) {
 	}
 	if err := sandboxed("sleep 5 & kill $!"); err != nil {
 		t.Error("signal to a child denied:", err)
+	}
+
+	// Another terminal of the user: opening it reads what is typed there and writes to its screen.
+	ptmx, err := os.OpenFile("/dev/ptmx", os.O_RDWR|syscall.O_NOCTTY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ptmx.Close()
+	var st unix.Stat_t
+	for _, err := range []error{
+		unix.IoctlSetInt(int(ptmx.Fd()), unix.TIOCPTYGRANT, 0), unix.IoctlSetInt(int(ptmx.Fd()), unix.TIOCPTYUNLK, 0), unix.Fstat(int(ptmx.Fd()), &st),
+	} {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	tty := fmt.Sprintf("/dev/ttys%03d", unix.Minor(uint64(st.Rdev)))
+	for _, sh := range []string{": <" + tty, ": >" + tty} {
+		if err := exec.Command("/bin/sh", "-c", sh).Run(); err != nil {
+			t.Fatalf("control: %q outside the sandbox: %v", sh, err)
+		}
+		if sandboxed(sh) == nil {
+			t.Errorf("%q allowed: a terminal of the user", sh)
+		}
+	}
+	if err := sandboxed("echo x >/dev/null; head -c 1 /dev/urandom >/dev/fd/1"); err != nil {
+		t.Error("ordinary devices denied:", err)
+	}
+
+	// The per-user temporary directory, where other applications leave files.
+	other := filepath.Join(t.TempDir(), "f")
+	os.WriteFile(other, []byte("x"), 0o600)
+	if sandboxed("cat "+other) == nil {
+		t.Error("read of another application's temporary file allowed")
 	}
 
 	defer exec.Command("/usr/bin/defaults", "delete", "kubesilicon.sandbox-test").Run()
