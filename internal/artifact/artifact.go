@@ -84,11 +84,15 @@ func clean(err error) error {
 	return err
 }
 
-var userinfo = regexp.MustCompile(`//[^/]*@`)
+var userinfo = regexp.MustCompile(`//.*@`)
 
 // Redact drops the parts of a URL that carry credentials: the query string (the signature of a
 // presigned URL) and user:password@.
 func Redact(u string) string {
 	s, _, _ := strings.Cut(u, "?")
-	return userinfo.ReplaceAllString(s, "//")
+	if p, err := url.Parse(s); err == nil {
+		p.User = nil
+		return p.String()
+	}
+	return userinfo.ReplaceAllString(s, "//") // no telling where the password ends: up to the last @
 }

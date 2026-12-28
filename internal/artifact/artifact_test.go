@@ -117,12 +117,27 @@ func TestErrorsHideCredentials(t *testing.T) {
 	root := openRoot(t, d)
 	for _, u := range []string{
 		"http://127.0.0.1:1/x?X-Amz-Signature=secret", "http://127.0.0.1:bad/x?X-Amz-Signature=secret",
-		strings.Replace(srv.URL, "//", "//bob:secret@", 1) + "/x", "http://bob:secret@127.0.0.1:bad/x",
+		strings.Replace(srv.URL, "//", "//bob:secret@", 1) + "/x", "http://bob:secret@127.0.0.1:bad/x", "http://bob:x/secret@127.0.0.1/x",
 	} {
 		for _, err := range []error{Download(context.Background(), u, root, "f"), Upload(context.Background(), root, "f", u)} {
 			if err == nil || strings.Contains(err.Error(), "secret") {
 				t.Errorf("%s: %v", u, err)
 			}
+		}
+	}
+}
+
+// The address is what tells the user which URL failed, so only credentials go.
+func TestRedactKeepsTheAddress(t *testing.T) {
+	for in, want := range map[string]string{
+		"https://host/dir/a@b.csv?sig=s":          "https://host/dir/a@b.csv",
+		"https://bob:secret@host/dir/a@b.csv":     "https://host/dir/a@b.csv",
+		"https://bob:sec/ret@host/dir/model.pt":   "https://host/dir/model.pt",
+		"https://bob:secret@host:bad/x?sig=s":     "https://host:bad/x",
+		"https://host/dir/with%20space.csv?a=b@c": "https://host/dir/with%20space.csv",
+	} {
+		if got := Redact(in); got != want {
+			t.Errorf("Redact(%q) = %q, want %q", in, got, want)
 		}
 	}
 }

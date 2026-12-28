@@ -105,13 +105,30 @@ func execJob(dir string) (int, string) {
 	var terminated atomic.Bool
 	go func() { <-sig; terminated.Store(true); cancel() }()
 
-	work := filepath.Join(dir, "work")
-	os.MkdirAll(work, 0o755)
-	root, err := os.OpenRoot(work) // before the script runs: it can replace the directory
+	// The script owns its work dir and can replace it with a link, and so can a process of an earlier
+	// job of this name that outlived it (setsid leaves the process group). So the directory is made
+	// anew and opened now, inside the job dir, and its path is never resolved again.
+	job, err := os.OpenRoot(dir)
+	if err != nil {
+		return 1, err.Error()
+	}
+	defer job.Close()
+	if err := job.RemoveAll("work"); err != nil {
+		return 1, err.Error()
+	}
+	if err := job.Mkdir("work", 0o755); err != nil {
+		return 1, err.Error()
+	}
+	root, err := job.OpenRoot("work")
 	if err != nil {
 		return 1, err.Error()
 	}
 	defer root.Close()
+	resolved, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return 1, err.Error()
+	}
+	work := filepath.Join(resolved, "work")
 	// TMPDIR is short on purpose: multiprocessing puts unix sockets there, and their path
 	// cannot exceed 104 bytes, which a directory under the job dir easily does.
 	tmp := tmpDir(dir)
@@ -144,7 +161,7 @@ func execJob(dir string) (int, string) {
 
 	argv := s.Command
 	if s.Script != "" {
-		if err := os.WriteFile(filepath.Join(work, "script.py"), []byte(s.Script), 0o644); err != nil {
+		if err := root.WriteFile("script.py", []byte(s.Script), 0o644); err != nil {
 			return 1, err.Error()
 		}
 		argv = []string{"python", "script.py"}

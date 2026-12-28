@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 
@@ -15,7 +16,7 @@ import (
 // Real sandbox-exec: write inside works, write outside and read of a secret are denied.
 func TestProfile(t *testing.T) {
 	home, _ := os.UserHomeDir()
-	work := t.TempDir()
+	work := real(t.TempDir())
 	secret := filepath.Join(home, ".kubesilicon-sandbox-test-secret")
 	if err := os.WriteFile(secret, []byte("x"), 0o600); err != nil {
 		t.Skip(err)
@@ -45,7 +46,7 @@ func TestProfile(t *testing.T) {
 // the sandbox where that is possible, so a test cannot pass just because the target is broken.
 func TestProfileBlocksEscapes(t *testing.T) {
 	home, _ := os.UserHomeDir()
-	work := t.TempDir()
+	work := real(t.TempDir())
 	outside, err := os.MkdirTemp("/private/tmp", "ks-t")
 	if err != nil {
 		t.Fatal(err)
@@ -135,5 +136,17 @@ func TestProfileBlocksEscapes(t *testing.T) {
 	defer exec.Command("/usr/bin/defaults", "delete", "kubesilicon.sandbox-test").Run()
 	if sandboxed("/usr/bin/defaults write kubesilicon.sandbox-test a 1 && /usr/bin/defaults read kubesilicon.sandbox-test") == nil {
 		t.Error("writing user preferences allowed")
+	}
+}
+
+// A writable path belongs to the script, which can make it a link to anywhere: following it would
+// open that place.
+func TestProfileDoesNotFollowWritablePaths(t *testing.T) {
+	target, link := real(t.TempDir()), filepath.Join(real(t.TempDir()), "work")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	if p := Profile("/Users/x", []string{link}, nil); strings.Contains(p, target) || !strings.Contains(p, link) {
+		t.Error(p)
 	}
 }

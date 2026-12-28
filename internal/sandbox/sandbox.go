@@ -34,7 +34,9 @@ const rules = `(version 1)
 (deny mach-lookup (global-name "com.apple.pasteboard.1"))
 `
 
-// Profile returns an SBPL profile. Later rules win, so the allows follow the denies.
+// Profile returns an SBPL profile. Later rules win, so the allows follow the denies. rw must hold
+// resolved paths (/tmp is /private/tmp): a process of the job can turn them into links, so they are
+// not resolved here.
 func Profile(home string, rw, ro []string) string {
 	var b strings.Builder
 	b.WriteString(rules)
@@ -53,7 +55,7 @@ func Profile(home string, rw, ro []string) string {
 	// Metadata only (stat, path traversal): exec needs it on every parent directory. No contents, no listings.
 	fmt.Fprintf(&b, "(allow file-read-metadata (subpath %q))\n", home)
 	for _, p := range rw {
-		fmt.Fprintf(&b, "(allow file-read* file-write* network-outbound (subpath %q))\n", real(p))
+		fmt.Fprintf(&b, "(allow file-read* file-write* network-outbound (subpath %q))\n", p)
 	}
 	for _, p := range ro {
 		fmt.Fprintf(&b, "(allow file-read* (subpath %q))\n", real(p))
