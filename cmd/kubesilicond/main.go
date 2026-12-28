@@ -10,6 +10,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"reflect"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"syscall"
@@ -68,7 +69,13 @@ func main() {
 	kctx := flag.String("context", "", "kubeconfig context (required, avoids acting on the wrong cluster)")
 	root := flag.String("root", filepath.Join(os.Getenv("HOME"), ".kubesilicon"), "state directory")
 	reserve := flag.String("memory-reserve", "", "memory the job queue leaves for everything else, e.g. 4Gi (default: 10% of the RAM, at least 2Gi)")
+	version := flag.Bool("version", false, "print the version and exit")
 	flag.Parse()
+	build, _ := debug.ReadBuildInfo() // go build stamps the git tag or commit
+	if *version {
+		fmt.Println(build.Main.Version)
+		return
+	}
 	if *kctx == "" {
 		log.Fatal("-context is required")
 	}
@@ -141,7 +148,7 @@ func main() {
 	d.jstore = jinf.GetStore()
 	d.cleanupJobs(d.jstore)
 	go d.runJobs()
-	log.Printf("kubesilicond ready (context %s)", *kctx)
+	log.Printf("kubesilicond ready (context %s, version %s)", *kctx, build.Main.Version)
 
 	go func() { <-ctx.Done(); d.q.ShutDown(); d.jq.ShutDown() }()
 	// Several workers, so a long image download does not hold up the other VMs. The queue never
