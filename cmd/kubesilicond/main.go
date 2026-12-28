@@ -83,6 +83,10 @@ func main() {
 	if *kctx == "" {
 		log.Fatal("-context is required")
 	}
+	abs, err := filepath.Abs(*root) // the runner of a job works in another directory
+	if err != nil {
+		log.Fatal(err)
+	}
 	_, total := mem.Available()
 	keep := max(total/10, 2<<30)
 	if *reserve != "" {
@@ -107,7 +111,7 @@ func main() {
 	newQ := func() workqueue.TypedRateLimitingInterface[string] {
 		return workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[string]())
 	}
-	d := &daemon{c: c, root: *root, vms: map[string]*proc{}, jobs: map[string]*proc{}, hold: map[string]hold{}, q: newQ(), jq: newQ(), reserve: keep, leases: lease.File}
+	d := &daemon{c: c, root: abs, vms: map[string]*proc{}, jobs: map[string]*proc{}, hold: map[string]hold{}, q: newQ(), jq: newQ(), reserve: keep, leases: lease.File}
 	if err := prepareRoot(d.root); err != nil {
 		log.Fatal(err)
 	}
