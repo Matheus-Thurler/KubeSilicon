@@ -7,7 +7,7 @@ MINOS = -mmacosx-version-min=13.0
 export CGO_CFLAGS = -O2 -g $(MINOS)
 export CGO_LDFLAGS = -O2 -g $(MINOS)
 
-bin/kubesilicond: $(shell find cmd/kubesilicond internal -name '*.go')
+bin/kubesilicond: go.mod go.sum $(shell find cmd/kubesilicond internal -name '*.go')
 	go build -o $@ ./cmd/kubesilicond
 	codesign --force --sign - --entitlements $(ENT) $@ 2>/dev/null || codesign --force --sign - --entitlements $(ENT) $@
 
@@ -23,7 +23,7 @@ check:
 	go vet ./...
 	go test -race ./...
 
-bin/kubesilicon: $(shell find cmd/kubesilicon -name '*.go')
+bin/kubesilicon: go.mod go.sum $(shell find cmd/kubesilicon -name '*.go')
 	go build -o $@ ./cmd/kubesilicon
 
 # make dist TAG=v1.2.3: what a release carries, in bin/dist. The signature is ad hoc: it has the
