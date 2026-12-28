@@ -45,6 +45,7 @@ type daemon struct {
 	mu   sync.Mutex
 	vms  map[string]*proc // launcher per VM; adopted from <dir>/pid after a daemon restart
 	jobs map[string]*proc // runner per SiliconJob, same model
+	hold map[string]hold  // VMs that could not be provisioned
 	jq   workqueue.TypedRateLimitingInterface[string]
 
 	jstore  cache.Store // SiliconJobs, for the queue order
@@ -53,6 +54,16 @@ type daemon struct {
 	lastAvail uint64                          // previous memory reading; only the job worker touches it
 	runner    func(dir string) (*proc, error) // starts the job runner; nil: the real one (a seam for tests)
 	leases    string                          // DHCP lease file; a test points it at a fixture
+}
+
+// hold is when a VM that failed to provision is tried again. A change to its spec does not wait.
+type hold struct {
+	version string // UID and generation of the object that failed
+	until   time.Time
+}
+
+func specVersion(u *unstructured.Unstructured) string {
+	return fmt.Sprintf("%s/%d", u.GetUID(), u.GetGeneration())
 }
 
 func main() {
@@ -88,6 +99,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	cfg.QPS, cfg.Burst = 50, 100 // a pass takes several requests, and the default of 5/s is for all VMs and jobs
 	c, err := dynamic.NewForConfig(cfg)
 	if err != nil {
 		log.Fatal(err)
@@ -95,7 +107,7 @@ func main() {
 	newQ := func() workqueue.TypedRateLimitingInterface[string] {
 		return workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[string]())
 	}
-	d := &daemon{c: c, root: *root, vms: map[string]*proc{}, jobs: map[string]*proc{}, q: newQ(), jq: newQ(), reserve: keep, leases: lease.File}
+	d := &daemon{c: c, root: *root, vms: map[string]*proc{}, jobs: map[string]*proc{}, hold: map[string]hold{}, q: newQ(), jq: newQ(), reserve: keep, leases: lease.File}
 	if err := prepareRoot(d.root); err != nil {
 		log.Fatal(err)
 	}
@@ -263,6 +275,13 @@ func (d *daemon) reconcile(ctx context.Context, key string) (time.Duration, erro
 		// and restartPolicy gets the same say as when the launcher died in view.
 		return d.exited(ctx, api, u, key)
 	case v == nil:
+		// The status writes below come back as events, which would start the next attempt at once.
+		d.mu.Lock()
+		h := d.hold[key]
+		d.mu.Unlock()
+		if wait := time.Until(h.until); wait > 0 && h.version == specVersion(u) {
+			return wait, nil
+		}
 		if err := d.setStatus(ctx, api, u, "Provisioning", "", "", false); err != nil {
 			return 0, err
 		}
@@ -273,7 +292,13 @@ func (d *daemon) reconcile(ctx context.Context, key string) (time.Duration, erro
 			if wanted.Err() != nil { // deleted or stopped meanwhile: the next pass sees it
 				return time.Millisecond, nil
 			}
-			return 30 * time.Second, d.setStatus(ctx, api, u, "Failed", "", err.Error(), false)
+			if err := d.setStatus(ctx, api, u, "Failed", "", err.Error(), false); err != nil {
+				return 0, err
+			}
+			d.mu.Lock()
+			d.hold[key] = hold{specVersion(u), time.Now().Add(30 * time.Second)}
+			d.mu.Unlock()
+			return 30 * time.Second, nil
 		}
 		d.mu.Lock()
 		d.vms[key] = nr
@@ -402,6 +427,7 @@ func (d *daemon) stop(key string) {
 	p := d.lookup(key)
 	d.mu.Lock()
 	delete(d.vms, key)
+	delete(d.hold, key)
 	d.mu.Unlock()
 	if p != nil {
 		p.stop()

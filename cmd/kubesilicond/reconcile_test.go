@@ -176,7 +176,7 @@ func vmFixture(t *testing.T, spec map[string]any) (*daemon, dynamic.ResourceInte
 		"spec":     spec,
 	}}
 	c := fake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{gvr: "SiliconVMList"}, u)
-	d := &daemon{c: c, root: t.TempDir(), vms: map[string]*proc{}}
+	d := &daemon{c: c, root: t.TempDir(), vms: map[string]*proc{}, hold: map[string]hold{}}
 	return d, c.Resource(gvr).Namespace("default"), d.dir("default/v")
 }
 
@@ -416,4 +416,33 @@ func patches(c dynamic.Interface, resource string) int {
 		}
 	}
 	return n
+}
+
+// The status writes of a failed pass come back as events, and the informer resyncs. Neither may start
+// the next attempt early: with a wrong sha256 each one downloads the whole image again.
+func TestReconcileFailedProvisionWaitsForItsRetry(t *testing.T) {
+	hits := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { hits++; w.WriteHeader(404) }))
+	defer srv.Close()
+	d, api, _ := vmFixture(t, map[string]any{"running": true, "disk": map[string]any{"source": srv.URL}})
+	os.Mkdir(filepath.Join(d.root, "cache"), 0o755)
+	for range 3 {
+		if after, err := d.reconcile(context.Background(), "default/v"); err != nil || after <= 0 || after > 30*time.Second {
+			t.Fatalf("next pass in %s, %v", after, err)
+		}
+	}
+	if hits != 1 {
+		t.Errorf("%d downloads before the retry was due, want 1", hits)
+	}
+	u, _ := api.Get(context.Background(), "v", metav1.GetOptions{}) // the user fixes the spec
+	u.SetGeneration(2)
+	if err := d.c.(*fake.FakeDynamicClient).Tracker().Update(gvr, u, "default"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.reconcile(context.Background(), "default/v"); err != nil {
+		t.Fatal(err)
+	}
+	if hits != 2 {
+		t.Errorf("%d downloads after a change to the spec, want 2: it does not wait", hits)
+	}
 }
