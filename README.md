@@ -39,6 +39,7 @@ make install CTX=kind-<your-cluster>    # build, install the CRD, start the daem
 
 Without Go or a clone: releases from v0.6.0 on carry the binaries. This runs the daemon in the terminal, not at login:
 
+<!-- x-release-please-start-version -->
 ```sh
 V=v0.6.0
 URL=https://github.com/Matheus-Thurler/KubeSilicon/releases/download/$V
@@ -46,6 +47,7 @@ mkdir -p ~/.local/bin && curl -fsSL $URL/kubesilicon-$V-darwin-arm64.tar.gz | ta
 kubectl --context kind-<your-cluster> apply -f $URL/crds.yaml
 ~/.local/bin/kubesilicond -context kind-<your-cluster>
 ```
+<!-- x-release-please-end -->
 
 They are signed ad hoc and not notarized, so macOS blocks a copy downloaded with a browser; use `curl`.
 
