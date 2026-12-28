@@ -1,5 +1,11 @@
-.PHONY: install uninstall test check
+.PHONY: install uninstall test check dist
 ENT = hack/vz.entitlements
+# The oldest macOS the README supports. Without it cgo targets the macOS of the build machine, and
+# the binary does not start on an older one. As flags, not MACOSX_DEPLOYMENT_TARGET: go build does not
+# see that variable change and would reuse cached objects of the other target.
+MINOS = -mmacosx-version-min=13.0
+export CGO_CFLAGS = -O2 -g $(MINOS)
+export CGO_LDFLAGS = -O2 -g $(MINOS)
 
 bin/kubesilicond: $(shell find cmd/kubesilicond internal -name '*.go')
 	go build -o $@ ./cmd/kubesilicond
@@ -19,6 +25,20 @@ check:
 
 bin/kubesilicon: $(shell find cmd/kubesilicon -name '*.go')
 	go build -o $@ ./cmd/kubesilicon
+
+# make dist TAG=v1.2.3: what a release carries, in bin/dist. The signature is ad hoc: it has the
+# entitlement Virtualization.framework asks for but is not notarized, so Gatekeeper blocks a copy
+# downloaded with a browser; curl and Homebrew do not quarantine theirs.
+DIST = bin/dist
+TARBALL = kubesilicon-$(TAG)-darwin-arm64.tar.gz
+dist: bin/kubesilicond bin/kubesilicon
+	@test -n "$(TAG)" || { echo "usage: make dist TAG=<vX.Y.Z>"; exit 2; }
+	mkdir -p $(DIST)
+	tar -czf $(DIST)/$(TARBALL) LICENSE -C bin kubesilicond kubesilicon
+	for f in config/crd/*.yaml; do echo ---; cat $$f; done >$(DIST)/crds.yaml
+	cp config/rbac/daemon.yaml $(DIST)/rbac.yaml
+	cd $(DIST) && shasum -a 256 $(TARBALL) crds.yaml rbac.yaml >checksums.txt
+	hack/formula.sh $(TAG) $$(shasum -a 256 $(DIST)/$(TARBALL) | cut -d' ' -f1) >$(DIST)/kubesilicon.rb
 
 # make install CTX=kind-kubesilicon [KCFG=kubeconfig]: build, install the CRD, run the daemon at login
 install:
