@@ -96,10 +96,8 @@ func main() {
 		return workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[string]())
 	}
 	d := &daemon{c: c, root: *root, vms: map[string]*proc{}, jobs: map[string]*proc{}, q: newQ(), jq: newQ(), reserve: keep, leases: lease.File}
-	for _, sub := range []string{"cache", "images", "vms", "jobs"} {
-		if err := os.MkdirAll(filepath.Join(d.root, sub), 0o755); err != nil {
-			log.Fatal(err)
-		}
+	if err := prepareRoot(d.root); err != nil {
+		log.Fatal(err)
 	}
 	release, err := singleton(d.root)
 	if err != nil {
@@ -110,35 +108,31 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	inf := dynamicinformer.NewFilteredDynamicSharedInformerFactory(c, 30*time.Second, metav1.NamespaceAll, nil).ForResource(gvr).Informer()
-	enqueue := func(o any) {
-		if k, err := cache.DeletionHandlingMetaNamespaceKeyFunc(o); err == nil {
-			d.q.Add(k)
+	watch := func(r schema.GroupVersionResource, q workqueue.TypedRateLimitingInterface[string]) cache.SharedIndexInformer {
+		inf := dynamicinformer.NewFilteredDynamicSharedInformerFactory(c, 30*time.Second, metav1.NamespaceAll, nil).ForResource(r).Informer()
+		enqueue := func(o any) {
+			if k, err := cache.DeletionHandlingMetaNamespaceKeyFunc(o); err == nil {
+				q.Add(k)
+			}
 		}
+		inf.AddEventHandler(cache.ResourceEventHandlerFuncs{
+			AddFunc: enqueue, UpdateFunc: func(_, n any) { enqueue(n) }, DeleteFunc: enqueue,
+		})
+		inf.SetWatchErrorHandlerWithContext(func(ctx context.Context, rf *cache.Reflector, err error) {
+			if err := missingCRD(r, err); err != nil {
+				log.Fatal(err)
+			}
+			cache.DefaultWatchErrorHandler(ctx, rf, err)
+		})
+		go inf.Run(ctx.Done())
+		return inf
 	}
-	inf.AddEventHandler(cache.ResourceEventHandlerFuncs{
-		AddFunc: enqueue, UpdateFunc: func(_, n any) { enqueue(n) }, DeleteFunc: enqueue,
-	})
-	go inf.Run(ctx.Done())
-	if !cache.WaitForCacheSync(ctx.Done(), inf.HasSynced) {
-		log.Fatal("CRD kubesilicon.io/v1 not found: apply config/crd first")
-	}
-	d.cleanup(inf.GetStore())
-
-	jinf := dynamicinformer.NewFilteredDynamicSharedInformerFactory(c, 30*time.Second, metav1.NamespaceAll, nil).ForResource(jobGVR).Informer()
-	jenqueue := func(o any) {
-		if k, err := cache.DeletionHandlingMetaNamespaceKeyFunc(o); err == nil {
-			d.jq.Add(k)
-		}
-	}
-	jinf.AddEventHandler(cache.ResourceEventHandlerFuncs{
-		AddFunc: jenqueue, UpdateFunc: func(_, n any) { jenqueue(n) }, DeleteFunc: jenqueue,
-	})
-	go jinf.Run(ctx.Done())
-	if !cache.WaitForCacheSync(ctx.Done(), jinf.HasSynced) {
-		log.Fatal("CRD siliconjobs.kubesilicon.io not found: apply config/crd first")
+	inf, jinf := watch(gvr, d.q), watch(jobGVR, d.jq)
+	if !cache.WaitForCacheSync(ctx.Done(), inf.HasSynced, jinf.HasSynced) {
+		log.Fatal("stopped before the first list of SiliconVMs and SiliconJobs")
 	}
 	d.jstore = jinf.GetStore()
+	d.cleanup(inf.GetStore())
 	d.cleanupJobs(d.jstore)
 	go d.runJobs()
 	log.Printf("kubesilicond ready (context %s)", *kctx)
@@ -156,6 +150,26 @@ func main() {
 }
 
 const vmWorkers = 4
+
+// prepareRoot creates the state directory. It is private to the user: it holds the disks and the
+// cloud-init user data, which may carry a password. The chmod fixes one made by an older version.
+func prepareRoot(root string) error {
+	for _, sub := range []string{"cache", "images", "vms", "jobs"} {
+		if err := os.MkdirAll(filepath.Join(root, sub), 0o755); err != nil {
+			return err
+		}
+	}
+	return os.Chmod(root, 0o700)
+}
+
+// missingCRD is the error to stop with when a list or watch failed because r is not installed; nil
+// for any other failure, which the informer retries.
+func missingCRD(r schema.GroupVersionResource, err error) error {
+	if !errors.IsNotFound(err) {
+		return nil
+	}
+	return fmt.Errorf("CRD %s.%s not found: apply config/crd first", r.Resource, r.Group)
+}
 
 func (d *daemon) runVMs(ctx context.Context) {
 	for {
