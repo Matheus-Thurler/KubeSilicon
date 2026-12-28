@@ -51,6 +51,14 @@ kubectl --context kind-<your-cluster> apply -f $URL/crds.yaml
 
 They are signed ad hoc and not notarized, so macOS blocks a copy downloaded with a browser; use `curl`.
 
+Or with Homebrew, which also installs `qemu` and `uv`; the CRDs are still applied as above:
+
+```sh
+brew tap matheus-thurler/tap
+brew trust --formula matheus-thurler/tap/kubesilicon
+brew install matheus-thurler/tap/kubesilicon
+```
+
 In another terminal:
 
 ```yaml
