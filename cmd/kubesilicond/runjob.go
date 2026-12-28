@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"log"
 	"os"
 	"os/exec"
@@ -116,7 +117,7 @@ func execJob(dir string) (int, string) {
 		return 1, err.Error()
 	}
 	defer job.Close()
-	if err := job.RemoveAll("work"); err != nil {
+	if err := removeTree(filepath.Join(dir, "work")); err != nil {
 		return 1, err.Error()
 	}
 	if err := job.Mkdir("work", 0o755); err != nil {
@@ -135,11 +136,11 @@ func execJob(dir string) (int, string) {
 	// TMPDIR is short on purpose: multiprocessing puts unix sockets there, and their path
 	// cannot exceed 104 bytes, which a directory under the job dir easily does.
 	tmp := tmpDir(dir)
-	os.RemoveAll(tmp)
+	removeTree(tmp)
 	if err := os.Mkdir(tmp, 0o700); err != nil {
 		return 1, err.Error()
 	}
-	defer os.RemoveAll(tmp)
+	defer removeTree(tmp)
 	for _, in := range s.Inputs {
 		say("input %s", in.Path)
 		if err := artifact.Download(ctx, in.URL, root, in.Path); err != nil {
@@ -250,11 +251,44 @@ wait:
 	}
 	for _, o := range s.Outputs {
 		say("output %s", o.Path)
-		if err := artifact.Upload(ctx, root, o.Path, o.URL); err != nil {
+		if err := artifact.Upload(ctx, root, inside(work, o.Path), o.URL); err != nil {
 			return end(ctx, terminated.Load(), 1, "output: "+err.Error())
 		}
 	}
 	return 0, "done"
+}
+
+// inside names an output by where it really is, when it is behind a link that stays in the work dir:
+// os.Root refuses an absolute link wherever it points. It only picks the name. What is opened is
+// still up to the os.Root, so a script that changes the link meanwhile gains nothing.
+func inside(work, name string) string {
+	if p, err := filepath.EvalSymlinks(filepath.Join(work, name)); err == nil {
+		if rel, err := filepath.Rel(work, p); err == nil && filepath.IsLocal(rel) {
+			return rel
+		}
+	}
+	return name
+}
+
+// removeTree is os.RemoveAll that also gets rid of the read-only directories a script left. It goes
+// through an os.Root, so the chmod never follows a link out of there.
+func removeTree(path string) error {
+	if os.RemoveAll(path) == nil {
+		return nil
+	}
+	root, err := os.OpenRoot(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	name := filepath.Base(path)
+	fs.WalkDir(root.FS(), name, func(p string, e fs.DirEntry, _ error) error {
+		if e != nil && e.IsDir() {
+			root.Chmod(p, 0o700)
+		}
+		return nil // RemoveAll below says what is still in the way
+	})
+	return root.RemoveAll(name)
 }
 
 // tmpDir is the job's temporary directory, the same for every attempt of the job.

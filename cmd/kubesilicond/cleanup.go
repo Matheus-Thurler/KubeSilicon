@@ -1,12 +1,15 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
 	"path/filepath"
 	"strings"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/tools/cache"
@@ -38,6 +41,21 @@ func (d *daemon) claim(cluster string, vms, jobs cache.Store) error {
 		}
 	}
 	return os.WriteFile(filepath.Join(d.root, "cluster"), []byte(cluster), 0o644)
+}
+
+var errOtherCluster = errors.New("the API server now answers for another cluster")
+
+// checkCluster is asked before the state of a missing object is removed: claim only looks at start,
+// and a cluster recreated behind the same address has none of the objects either.
+func (d *daemon) checkCluster(ctx context.Context) error {
+	system, err := d.c.Resource(nsGVR).Get(ctx, "kube-system", metav1.GetOptions{})
+	if err != nil {
+		return err
+	}
+	if string(system.GetUID()) != readString(d.root, "cluster") {
+		return errOtherCluster
+	}
+	return nil
 }
 
 // cleanup removes the state (and stops the launcher) of VMs whose object was deleted, or deleted

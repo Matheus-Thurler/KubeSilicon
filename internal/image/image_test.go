@@ -37,7 +37,7 @@ func TestDiskRejectsFilesOfTheHost(t *testing.T) {
 	qemuImg(t, "create", "-q", "-f", "qcow2", "-b", secret, "-F", "raw", backed)
 	os.Symlink(secret, filepath.Join(images, "link"))
 
-	if err := Disk(good, "", cache, images, dest, 2<<20); err != nil {
+	if err := Disk(t.Context(), good, "", cache, images, dest, 2<<20); err != nil {
 		t.Fatalf("self-contained qcow2 under the image dir: %v", err)
 	}
 	if st, _ := os.Stat(dest); st == nil || st.Size() != 2<<20 {
@@ -50,7 +50,7 @@ func TestDiskRejectsFilesOfTheHost(t *testing.T) {
 		"qcow2 with a backing file":  backed,
 	} {
 		os.Remove(dest)
-		if err := Disk(src, "", cache, images, dest, 0); err == nil {
+		if err := Disk(t.Context(), src, "", cache, images, dest, 0); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
 		if b, _ := os.ReadFile(dest); strings.Contains(string(b), "TOPSECRET") {
@@ -61,7 +61,7 @@ func TestDiskRejectsFilesOfTheHost(t *testing.T) {
 	// The same backing-file image, served over HTTP.
 	srv := httptest.NewServer(http.FileServer(http.Dir(images)))
 	defer srv.Close()
-	if err := Disk(srv.URL+"/backed.qcow2", "", cache, images, dest, 0); err == nil {
+	if err := Disk(t.Context(), srv.URL+"/backed.qcow2", "", cache, images, dest, 0); err == nil {
 		t.Error("downloaded qcow2 with a backing file: accepted")
 	}
 }
@@ -72,18 +72,44 @@ func TestFetchChecksum(t *testing.T) {
 	defer srv.Close()
 	cache := t.TempDir()
 
-	if _, err := fetch(srv.URL, strings.Repeat("0", 64), cache); err == nil {
+	if _, err := fetch(t.Context(), srv.URL, strings.Repeat("0", 64), cache); err == nil {
 		t.Fatal("wrong sha256 accepted")
 	}
 	if left, _ := os.ReadDir(cache); len(left) != 0 {
 		t.Fatalf("a rejected download stayed in the cache: %v", left)
 	}
 	sum := strings.ToUpper(fmt.Sprintf("%x", sha256.Sum256(body)))
-	p, err := fetch(srv.URL, sum, cache)
+	p, err := fetch(t.Context(), srv.URL, sum, cache)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if b, _ := os.ReadFile(p); string(b) != string(body) {
 		t.Fatalf("cached %q", b)
+	}
+}
+
+// Joined with nothing in between, the URL "U"+sum without a checksum had the cache key of "U" with it,
+// so an image nobody checked was used for a VM that pins one.
+func TestFetchChecksumNotBypassedByCache(t *testing.T) {
+	good := []byte("good")
+	sum := fmt.Sprintf("%x", sha256.Sum256(good))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, sum) {
+			w.Write([]byte("evil"))
+			return
+		}
+		w.Write(good)
+	}))
+	defer srv.Close()
+	cache := t.TempDir()
+	if _, err := fetch(t.Context(), srv.URL+"/img"+sum, "", cache); err != nil {
+		t.Fatal(err)
+	}
+	p, err := fetch(t.Context(), srv.URL+"/img", sum, cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(p); string(b) != "good" {
+		t.Fatalf("a VM with spec.disk.sha256 got %q", b)
 	}
 }

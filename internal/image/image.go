@@ -2,6 +2,7 @@
 package image
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -25,9 +26,9 @@ import (
 // src comes from a cluster object, so it is untrusted: a local path outside localDir, or an image
 // that points at another file (qcow2 backing file or external data file), would copy a file of
 // the Mac into the guest disk. Both are rejected.
-func Disk(src, sum, cacheDir, localDir, dest string, size int64) error {
+func Disk(ctx context.Context, src, sum, cacheDir, localDir, dest string, size int64) error {
 	if strings.HasPrefix(src, "http://") || strings.HasPrefix(src, "https://") {
-		p, err := fetch(src, sum, cacheDir)
+		p, err := fetch(ctx, src, sum, cacheDir)
 		if err != nil {
 			return err
 		}
@@ -48,7 +49,7 @@ func Disk(src, sum, cacheDir, localDir, dest string, size int64) error {
 	// next start would boot.
 	part := dest + ".part"
 	defer os.Remove(part)
-	if out, err := exec.Command("qemu-img", "convert", "-f", format, "-O", "raw", src, part).CombinedOutput(); err != nil {
+	if out, err := exec.CommandContext(ctx, "qemu-img", "convert", "-f", format, "-O", "raw", src, part).CombinedOutput(); err != nil {
 		return fmt.Errorf("qemu-img convert: %v: %s", err, out)
 	}
 	if size > 0 {
@@ -103,13 +104,18 @@ func probe(path string) (string, error) {
 // forever. A very slow link needs a bigger value or a per-read idle timeout.
 var client = &http.Client{Timeout: time.Hour}
 
-func fetch(url, sum, cacheDir string) (string, error) {
-	p := filepath.Join(cacheDir, fmt.Sprintf("%x", sha256.Sum256([]byte(url+sum)))[:16])
+func fetch(ctx context.Context, url, sum, cacheDir string) (string, error) {
+	// The line break keeps url and sum apart in the key: a URL that ends in a checksum is not a pinned one.
+	p := filepath.Join(cacheDir, fmt.Sprintf("%x", sha256.Sum256([]byte(url+"\n"+sum)))[:16])
 	if _, err := os.Stat(p); err == nil {
 		return p, nil
 	}
 	shown := artifact.Redact(url)
-	resp, err := client.Get(url)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	var resp *http.Response
+	if err == nil {
+		resp, err = client.Do(req)
+	}
 	if err != nil {
 		var ue *neturl.Error
 		if errors.As(err, &ue) {

@@ -16,7 +16,7 @@ import (
 
 // Files in a VM directory about how its launcher ended.
 const (
-	exitFile     = "vmexit"   // written by the launcher when the guest stops by itself: exitShutdown or exitError
+	exitFile     = "vmexit"   // written by the launcher when the guest stops by itself: exitShutdown, exitError or, if it never started, "error: <reason>"
 	deadFile     = "dead"     // its mtime is when the daemon saw the VM down and started the restart delay
 	restartsFile = "restarts" // times restartPolicy brought the VM back
 
@@ -59,12 +59,14 @@ func (d *daemon) exited(ctx context.Context, api dynamic.ResourceInterface, u *u
 	dir := d.dir(key)
 	exit := readString(dir, exitFile)
 	policy, _, _ := unstructured.NestedString(u.Object, "spec", "restartPolicy")
+	what := "VM process exited (see launcher.log and console.log in " + dir + ")"
+	if why, ok := strings.CutPrefix(exit, exitError+": "); ok {
+		what = "the VM did not start: " + why
+	} else if exit == exitShutdown {
+		what = "the guest shut down"
+	}
 	if !shouldRestart(policy, exit) {
-		msg := "VM process exited (see launcher.log and console.log in " + dir + "); toggle spec.running to start it again"
-		if exit == exitShutdown {
-			msg = "the guest shut down; toggle spec.running to start it again"
-		}
-		return 0, d.setStatus(ctx, api, u, "Stopped", "", msg, false)
+		return 0, d.setStatus(ctx, api, u, "Stopped", "", what+"; toggle spec.running to start it again", false)
 	}
 	marker := filepath.Join(dir, deadFile)
 	st, err := os.Stat(marker)
@@ -78,7 +80,7 @@ func (d *daemon) exited(ctx context.Context, api dynamic.ResourceInterface, u *u
 	}
 	n := restarts(dir)
 	if wait := restartDelay(n) - time.Since(st.ModTime()); wait > 0 {
-		return wait, d.setStatus(ctx, api, u, "Restarting", "", fmt.Sprintf("VM is down, restart %d in %s (restartPolicy %s)", n+1, restartDelay(n), policy), false)
+		return wait, d.setStatus(ctx, api, u, "Restarting", "", fmt.Sprintf("%s; restart %d in %s (restartPolicy %s)", what, n+1, restartDelay(n), policy), false)
 	}
 	if err := os.WriteFile(filepath.Join(dir, restartsFile), []byte(strconv.Itoa(n+1)), 0o644); err != nil {
 		return 0, err

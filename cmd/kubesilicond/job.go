@@ -40,6 +40,9 @@ func (d *daemon) reconcileJob(ctx context.Context, key string) (time.Duration, e
 	dir := d.jobDir(key)
 	u, err := api.Get(ctx, name, metav1.GetOptions{})
 	if errors.IsNotFound(err) {
+		if err := d.checkCluster(ctx); err != nil {
+			return 0, err
+		}
 		d.stopJob(key)
 		return 0, removeJob(dir)
 	}
@@ -67,6 +70,7 @@ func (d *daemon) reconcileJob(ctx context.Context, key string) (time.Duration, e
 	running, ok, _ := unstructured.NestedBool(u.Object, "spec", "running")
 	if ok && !running {
 		d.stopJob(key)
+		killStale(dir)
 		os.WriteFile(filepath.Join(dir, "exit"), []byte("130 "+cancelMsg), 0o644)
 		return 0, d.setJobStatus(ctx, api, u, "Cancelled", cancelMsg)
 	}
@@ -110,10 +114,10 @@ func (d *daemon) reconcileJob(ctx context.Context, key string) (time.Duration, e
 	if !ok {
 		limit = 2
 	}
+	killStale(dir)
 	if int64(n) >= limit {
 		return 0, d.setJobStatus(ctx, api, u, "Failed", fmt.Sprintf("interrupted %d time(s) without a result, giving up (see launcher.log in %s)", n+1, dir))
 	}
-	killStale(dir)
 	for _, f := range []string{"venv", "work", "pid", "pgid", "exit", "mem"} {
 		os.RemoveAll(filepath.Join(dir, f))
 	}
@@ -127,9 +131,10 @@ func (d *daemon) reconcileJob(ctx context.Context, key string) (time.Duration, e
 	return time.Second, d.setJobStatusN(ctx, api, u, "Pending", fmt.Sprintf("interrupted, retry %d of %d", n+1, limit), n+1, -1)
 }
 
-// killStale kills the script's process group left by a runner that died (kill -9): without this
-// the retry would run next to it. A pgid written before the last boot is ignored: after a reboot
-// the number may belong to an unrelated process.
+// killStale kills the script's process group left by a runner that died (kill -9): without this it
+// would keep the GPU and its memory, with no limit and no timeout, next to the retry or the next job.
+// The number may belong to an unrelated process by now, so a pgid written before the last boot, or
+// before the process that has it started, is ignored.
 func killStale(dir string) {
 	f := filepath.Join(dir, "pgid")
 	st, err := os.Stat(f)
@@ -138,9 +143,15 @@ func killStale(dir string) {
 		return
 	}
 	b, _ := os.ReadFile(f)
-	if pg, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil && pg > 1 {
-		syscall.Kill(-pg, syscall.SIGKILL)
+	pg, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil || pg <= 1 {
+		return
 	}
+	// No such process is fine: its children keep the group, and the number is not reused meanwhile.
+	if p, err := unix.SysctlKinfoProc("kern.proc.pid", pg); err == nil && st.ModTime().Before(time.Unix(p.Proc.P_starttime.Unix())) {
+		return
+	}
+	syscall.Kill(-pg, syscall.SIGKILL)
 }
 
 const cancelMsg = "cancelled by spec.running=false"
@@ -157,10 +168,12 @@ func exitPhase(code int, msg string) string {
 	return "Failed"
 }
 
-// removeJob drops the local state of a job, including the temp dir a killed runner leaves behind.
+// removeJob drops the local state of a job, including the script and the temp dir a killed runner
+// leaves behind.
 func removeJob(dir string) error {
-	os.RemoveAll(tmpDir(dir))
-	return os.RemoveAll(dir)
+	killStale(dir)
+	removeTree(tmpDir(dir))
+	return removeTree(dir)
 }
 
 func attempts(u *unstructured.Unstructured) int {

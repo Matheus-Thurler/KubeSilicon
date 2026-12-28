@@ -31,7 +31,7 @@ spec:
                 cpu: { type: integer, minimum: 1, default: 2 }
                 memory: { type: string, default: 2Gi }
                 restartPolicy: { type: string, enum: [Never, OnFailure, Always], default: Never, description: "what to do when the VM is down while running is true: OnFailure restarts after a crash, Always also after the guest shuts itself down" }
-                readinessPort: { type: integer, minimum: 1, maximum: 65535, default: 22, description: "the Ready condition is True while the guest accepts TCP connections on this port" }
+                readinessPort: { type: integer, minimum: 1, maximum: 65535, default: 22, description: "the Ready condition is True while the guest accepts TCP connections on this port; the DNS name of the VM resolves only while it is Ready" }
                 nestedVirtualization: { type: boolean, default: false, description: "expose /dev/kvm to the guest (M3 or newer, macOS 15 or newer)" }
                 disk:
                   type: object

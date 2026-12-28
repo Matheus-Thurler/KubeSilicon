@@ -46,6 +46,7 @@ type daemon struct {
 	mu   sync.Mutex
 	vms  map[string]*proc // launcher per VM; adopted from <dir>/pid after a daemon restart
 	jobs map[string]*proc // runner per SiliconJob, same model
+	hold map[string]hold  // VMs that could not be provisioned
 	jq   workqueue.TypedRateLimitingInterface[string]
 
 	jstore  cache.Store // SiliconJobs, for the queue order
@@ -54,6 +55,16 @@ type daemon struct {
 	lastAvail uint64                          // previous memory reading; only the job worker touches it
 	runner    func(dir string) (*proc, error) // starts the job runner; nil: the real one (a seam for tests)
 	leases    string                          // DHCP lease file; a test points it at a fixture
+}
+
+// hold is when a VM that failed to provision is tried again. A change to its spec does not wait.
+type hold struct {
+	version string // UID and generation of the object that failed
+	until   time.Time
+}
+
+func specVersion(u *unstructured.Unstructured) string {
+	return fmt.Sprintf("%s/%d", u.GetUID(), u.GetGeneration())
 }
 
 func main() {
@@ -79,6 +90,10 @@ func main() {
 	if *kctx == "" {
 		log.Fatal("-context is required")
 	}
+	abs, err := filepath.Abs(*root) // the runner of a job works in another directory
+	if err != nil {
+		log.Fatal(err)
+	}
 	_, total := mem.Available()
 	keep := max(total/10, 2<<30)
 	if *reserve != "" {
@@ -95,6 +110,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	cfg.QPS, cfg.Burst = 50, 100 // a pass takes several requests, and the default of 5/s is for all VMs and jobs
 	c, err := dynamic.NewForConfig(cfg)
 	if err != nil {
 		log.Fatal(err)
@@ -102,7 +118,7 @@ func main() {
 	newQ := func() workqueue.TypedRateLimitingInterface[string] {
 		return workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[string]())
 	}
-	d := &daemon{c: c, root: *root, vms: map[string]*proc{}, jobs: map[string]*proc{}, q: newQ(), jq: newQ(), reserve: keep, leases: lease.File}
+	d := &daemon{c: c, root: abs, vms: map[string]*proc{}, jobs: map[string]*proc{}, hold: map[string]hold{}, q: newQ(), jq: newQ(), reserve: keep, leases: lease.File}
 	if err := prepareRoot(d.root); err != nil {
 		log.Fatal(err)
 	}
@@ -193,6 +209,8 @@ func (d *daemon) runVMs(ctx context.Context) {
 		}
 		after, err := d.reconcile(ctx, k)
 		switch {
+		case err == errOtherCluster:
+			log.Fatal(err) // the VMs and jobs keep running; the next start says what to do (claim)
 		case err != nil:
 			log.Printf("%s: %v", k, err)
 			d.q.AddRateLimited(k)
@@ -215,6 +233,8 @@ func (d *daemon) runJobs() {
 		}
 		after, err := d.reconcileJob(context.Background(), k)
 		switch {
+		case err == errOtherCluster:
+			log.Fatal(err)
 		case err != nil:
 			log.Printf("job %s: %v", k, err)
 			d.jq.AddRateLimited(k)
@@ -236,6 +256,9 @@ func (d *daemon) reconcile(ctx context.Context, key string) (time.Duration, erro
 	api := d.c.Resource(gvr).Namespace(ns)
 	u, err := api.Get(ctx, name, metav1.GetOptions{})
 	if errors.IsNotFound(err) {
+		if err := d.checkCluster(ctx); err != nil {
+			return 0, err
+		}
 		d.stop(key)
 		return 0, os.RemoveAll(d.dir(key))
 	}
@@ -270,12 +293,30 @@ func (d *daemon) reconcile(ctx context.Context, key string) (time.Duration, erro
 		// and restartPolicy gets the same say as when the launcher died in view.
 		return d.exited(ctx, api, u, key)
 	case v == nil:
+		// The status writes below come back as events, which would start the next attempt at once.
+		d.mu.Lock()
+		h := d.hold[key]
+		d.mu.Unlock()
+		if wait := time.Until(h.until); wait > 0 && h.version == specVersion(u) {
+			return wait, nil
+		}
 		if err := d.setStatus(ctx, api, u, "Provisioning", "", "", false); err != nil {
 			return 0, err
 		}
-		nr, err := d.provision(key, u)
+		wanted, cancel := whileWanted(ctx, api, name)
+		defer cancel()
+		nr, err := d.provision(wanted, key, u)
 		if err != nil {
-			return 30 * time.Second, d.setStatus(ctx, api, u, "Failed", "", err.Error(), false)
+			if wanted.Err() != nil { // deleted or stopped meanwhile: the next pass sees it
+				return time.Millisecond, nil
+			}
+			if err := d.setStatus(ctx, api, u, "Failed", "", err.Error(), false); err != nil {
+				return 0, err
+			}
+			d.mu.Lock()
+			d.hold[key] = hold{specVersion(u), time.Now().Add(30 * time.Second)}
+			d.mu.Unlock()
+			return 30 * time.Second, nil
 		}
 		d.mu.Lock()
 		d.vms[key] = nr
@@ -298,7 +339,35 @@ func (d *daemon) reconcile(ctx context.Context, key string) (time.Duration, erro
 	return next, d.setStatus(ctx, api, u, "Running", ip, "", ready)
 }
 
-func (d *daemon) provision(key string, u *unstructured.Unstructured) (*proc, error) {
+// whileWanted returns a context that ends when the VM is deleted or stopped, so that a long image
+// download does not go on for nothing. The queue holds back the VM's events during the pass, hence
+// the polling.
+func whileWanted(ctx context.Context, api dynamic.ResourceInterface, name string) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(ctx)
+	go func() {
+		defer cancel()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(3 * time.Second):
+			}
+			u, err := api.Get(ctx, name, metav1.GetOptions{})
+			if errors.IsNotFound(err) {
+				return
+			}
+			if err != nil {
+				continue
+			}
+			if running, _, _ := unstructured.NestedBool(u.Object, "spec", "running"); !running || u.GetDeletionTimestamp() != nil {
+				return
+			}
+		}
+	}()
+	return ctx, cancel
+}
+
+func (d *daemon) provision(ctx context.Context, key string, u *unstructured.Unstructured) (*proc, error) {
 	spec, _ := u.Object["spec"].(map[string]any)
 	src, _, _ := unstructured.NestedString(spec, "disk", "source")
 	if src == "" {
@@ -308,7 +377,7 @@ func (d *daemon) provision(key string, u *unstructured.Unstructured) (*proc, err
 	if err != nil {
 		return nil, err
 	}
-	mem, err := quantity(spec, 2<<30, "memory")
+	mem, err := memory(spec)
 	if err != nil {
 		return nil, err
 	}
@@ -332,7 +401,7 @@ func (d *daemon) provision(key string, u *unstructured.Unstructured) (*proc, err
 	disk := filepath.Join(dir, "disk.raw")
 	if _, err := os.Stat(disk); err != nil { // the disk persists across stop/start
 		sum, _, _ := unstructured.NestedString(spec, "disk", "sha256")
-		if err := image.Disk(src, sum, filepath.Join(d.root, "cache"), filepath.Join(d.root, "images"), disk, size); err != nil {
+		if err := image.Disk(ctx, src, sum, filepath.Join(d.root, "cache"), filepath.Join(d.root, "images"), disk, size); err != nil {
 			os.Remove(disk)
 			return nil, err
 		}
@@ -344,7 +413,7 @@ func (d *daemon) provision(key string, u *unstructured.Unstructured) (*proc, err
 	forget(dir, exitFile, deadFile)
 	return spawnVM(dir, vm.Config{
 		Disk: disk, Seed: iso, EFIVars: filepath.Join(dir, "efivars"), Console: filepath.Join(dir, "console.log"), Sock: filepath.Join(dir, "console.sock"),
-		CPUs: uint(cpu), MemBytes: uint64(mem), Nested: nested,
+		CPUs: uint(cpu), MemBytes: mem, Nested: nested,
 	})
 }
 
@@ -376,6 +445,7 @@ func (d *daemon) stop(key string) {
 	p := d.lookup(key)
 	d.mu.Lock()
 	delete(d.vms, key)
+	delete(d.hold, key)
 	d.mu.Unlock()
 	if p != nil {
 		p.stop()
@@ -391,7 +461,7 @@ func (d *daemon) setStatus(ctx context.Context, api dynamic.ResourceInterface, u
 	// does not stop the status, because DNS is not what makes the VM Ready.
 	// ponytail: two applies per pass, one Mac and a few VMs. A fleet would watch the Service
 	// instead, or remember the last applied IP and re-check on a timer.
-	if err := d.syncDNS(ctx, u, ip); err != nil {
+	if err := d.syncDNS(ctx, u, ip, ready); err != nil {
 		log.Printf("%s/%s: publish DNS: %v", u.GetNamespace(), u.GetName(), err)
 	}
 	if reflect.DeepEqual(st, cur) {
@@ -402,8 +472,10 @@ func (d *daemon) setStatus(ctx context.Context, api dynamic.ResourceInterface, u
 	if err := unstructured.SetNestedField(u.Object, st, "status"); err != nil {
 		return err
 	}
-	if _, err := api.UpdateStatus(ctx, u, metav1.UpdateOptions{}); err != nil {
+	if u, err := api.UpdateStatus(ctx, u, metav1.UpdateOptions{}); err != nil {
 		return err
+	} else {
+		obj.SetResourceVersion(u.GetResourceVersion())
 	}
 	obj.Object["status"] = st
 	return nil
@@ -459,4 +531,11 @@ func remove(s []string, v string) []string {
 		}
 	}
 	return out
+}
+
+// memory is spec.memory rounded down to a whole MiB, the unit Virtualization.framework takes: 1G is
+// a valid quantity and is not one.
+func memory(spec map[string]any) (uint64, error) {
+	q, err := quantity(spec, 2<<30, "memory")
+	return uint64(q) >> 20 << 20, err
 }
