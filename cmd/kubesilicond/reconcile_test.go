@@ -119,6 +119,54 @@ func TestReconcileJobCancelled(t *testing.T) {
 	}
 }
 
+// The runner writes its result and exits between the two looks the daemon takes. Read as an
+// interruption, a job that succeeded would run again.
+func TestReconcileJobFinishesDuringThePass(t *testing.T) {
+	c := exec.Command("sleep", "60")
+	if err := c.Start(); err != nil {
+		t.Fatal(err)
+	}
+	d, api, dir := jobFixture(t, map[string]any{"script": "x"}, &proc{c.Process.Pid})
+	reconcile(t, d)
+	d.mu.Lock() // parks the pass in lookupJob, after it looked for the exit file
+	done := make(chan error)
+	go func() { _, err := d.reconcileJob(context.Background(), "default/j"); done <- err }()
+	time.Sleep(200 * time.Millisecond)
+	os.WriteFile(filepath.Join(dir, "exit"), []byte("0 done"), 0o644)
+	c.Process.Kill()
+	c.Wait()
+	d.mu.Unlock()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	reconcile(t, d)
+	if st := status(t, api); st["phase"] != "Succeeded" || st["attempts"] != int64(0) {
+		t.Fatalf("a job that succeeded: %v", st)
+	}
+}
+
+// A finished job keeps its log, its result and its work dir (it may hold files no output sent),
+// not the gigabytes of its environment.
+func TestReconcileJobDropsEnvironmentWhenDone(t *testing.T) {
+	d, api, dir := jobFixture(t, map[string]any{"script": "x"}, &proc{os.Getpid()})
+	reconcile(t, d)
+	for _, sub := range []string{"venv", "work"} {
+		os.MkdirAll(filepath.Join(dir, sub), 0o755)
+	}
+	os.WriteFile(filepath.Join(dir, "job.log"), []byte("hello"), 0o644)
+	os.WriteFile(filepath.Join(dir, "exit"), []byte("0 done"), 0o644)
+	reconcile(t, d)
+	if _, err := os.Stat(filepath.Join(dir, "venv")); err == nil {
+		t.Error("venv kept after the job ended")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "work")); err != nil {
+		t.Error("work dir removed:", err)
+	}
+	if st := status(t, api); st["phase"] != "Succeeded" || st["logTail"] != "hello" {
+		t.Fatalf("after exit 0: %v", st)
+	}
+}
+
 // vmFixture is a daemon on a fake cluster holding one SiliconVM "default/v", with its VM directory.
 func vmFixture(t *testing.T, spec map[string]any) (*daemon, dynamic.ResourceInterface, string) {
 	t.Helper()

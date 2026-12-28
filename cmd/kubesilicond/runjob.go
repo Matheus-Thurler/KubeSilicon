@@ -79,7 +79,10 @@ func gib(b uint64) string { return strconv.FormatFloat(float64(b)/(1<<30), 'f', 
 // It always ends by writing <dir>/exit as "<code> <message>"; the daemon turns that into status.
 func runjob(dir string) {
 	code, msg := execJob(dir)
-	os.WriteFile(filepath.Join(dir, "exit"), []byte(fmt.Sprintf("%d %s", code, msg)), 0o644)
+	// Renamed into place: the daemon may read it at any moment.
+	exit := filepath.Join(dir, "exit")
+	os.WriteFile(exit+".part", []byte(fmt.Sprintf("%d %s", code, msg)), 0o644)
+	os.Rename(exit+".part", exit)
 }
 
 func execJob(dir string) (int, string) {
@@ -105,8 +108,30 @@ func execJob(dir string) (int, string) {
 	var terminated atomic.Bool
 	go func() { <-sig; terminated.Store(true); cancel() }()
 
-	work := filepath.Join(dir, "work")
-	os.MkdirAll(work, 0o755)
+	// The script owns its work dir and can replace it with a link, and so can a process of an earlier
+	// job of this name that outlived it (setsid leaves the process group). So the directory is made
+	// anew and opened now, inside the job dir, and its path is never resolved again.
+	job, err := os.OpenRoot(dir)
+	if err != nil {
+		return 1, err.Error()
+	}
+	defer job.Close()
+	if err := job.RemoveAll("work"); err != nil {
+		return 1, err.Error()
+	}
+	if err := job.Mkdir("work", 0o755); err != nil {
+		return 1, err.Error()
+	}
+	root, err := job.OpenRoot("work")
+	if err != nil {
+		return 1, err.Error()
+	}
+	defer root.Close()
+	resolved, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return 1, err.Error()
+	}
+	work := filepath.Join(resolved, "work")
 	// TMPDIR is short on purpose: multiprocessing puts unix sockets there, and their path
 	// cannot exceed 104 bytes, which a directory under the job dir easily does.
 	tmp := tmpDir(dir)
@@ -116,12 +141,8 @@ func execJob(dir string) (int, string) {
 	}
 	defer os.RemoveAll(tmp)
 	for _, in := range s.Inputs {
-		p, err := artifact.Path(work, in.Path)
-		if err == nil {
-			say("input %s", in.Path)
-			err = artifact.Download(ctx, in.URL, p)
-		}
-		if err != nil {
+		say("input %s", in.Path)
+		if err := artifact.Download(ctx, in.URL, root, in.Path); err != nil {
 			return end(ctx, terminated.Load(), 1, "input: "+err.Error())
 		}
 	}
@@ -143,7 +164,7 @@ func execJob(dir string) (int, string) {
 
 	argv := s.Command
 	if s.Script != "" {
-		if err := os.WriteFile(filepath.Join(work, "script.py"), []byte(s.Script), 0o644); err != nil {
+		if err := root.WriteFile("script.py", []byte(s.Script), 0o644); err != nil {
 			return 1, err.Error()
 		}
 		argv = []string{"python", "script.py"}
@@ -210,6 +231,8 @@ wait:
 			}
 		}
 	}
+	// Whatever the script left in the background.
+	syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 	if peak > 0 { // a job shorter than one sample has no number worth printing
 		say("peak memory %s", gib(peak))
 	}
@@ -226,12 +249,8 @@ wait:
 		return 1, werr.Error()
 	}
 	for _, o := range s.Outputs {
-		p, err := artifact.Path(work, o.Path)
-		if err == nil {
-			say("output %s", o.Path)
-			err = artifact.Upload(ctx, p, o.URL)
-		}
-		if err != nil {
+		say("output %s", o.Path)
+		if err := artifact.Upload(ctx, root, o.Path, o.URL); err != nil {
 			return end(ctx, terminated.Load(), 1, "output: "+err.Error())
 		}
 	}

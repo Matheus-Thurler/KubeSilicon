@@ -12,20 +12,14 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
+	"syscall"
 )
 
-// Path joins rel under dir and rejects anything that escapes it.
-func Path(dir, rel string) (string, error) {
-	p := filepath.Join(dir, rel)
-	if rel == "" || filepath.IsAbs(rel) || (p != dir && !strings.HasPrefix(p, dir+string(filepath.Separator))) {
-		return "", fmt.Errorf("path %q must be relative and stay inside the work dir", rel)
-	}
-	return p, nil
-}
-
-func Download(ctx context.Context, src, dest string) error {
-	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+// Download writes src to name under root. An os.Root refuses a name, or a symlink, that leaves it.
+func Download(ctx context.Context, src string, root *os.Root, name string) error {
+	if err := root.MkdirAll(filepath.Dir(name), 0o755); err != nil {
 		return err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, src, nil)
@@ -38,9 +32,9 @@ func Download(ctx context.Context, src, dest string) error {
 	}
 	defer r.Body.Close()
 	if r.StatusCode/100 != 2 {
-		return fmt.Errorf("GET %s: %s", redact(src), r.Status)
+		return fmt.Errorf("GET %s: %s", Redact(src), r.Status)
 	}
-	f, err := os.Create(dest)
+	f, err := root.Create(name)
 	if err != nil {
 		return err
 	}
@@ -49,8 +43,11 @@ func Download(ctx context.Context, src, dest string) error {
 	return err
 }
 
-func Upload(ctx context.Context, src, dst string) error {
-	f, err := os.Open(src)
+// Upload sends name under root to dst. The script wrote it and the runner is not in its sandbox:
+// root must be opened before the script runs, because the script can replace the directory, and
+// only a regular file is sent (O_NONBLOCK: opening a FIFO would wait forever).
+func Upload(ctx context.Context, root *os.Root, name, dst string) error {
+	f, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return err
 	}
@@ -58,6 +55,9 @@ func Upload(ctx context.Context, src, dst string) error {
 	st, err := f.Stat()
 	if err != nil {
 		return err
+	}
+	if !st.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular file", name)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPut, dst, f)
 	if err != nil {
@@ -70,7 +70,7 @@ func Upload(ctx context.Context, src, dst string) error {
 	}
 	defer r.Body.Close()
 	if r.StatusCode/100 != 2 {
-		return fmt.Errorf("PUT %s: %s", redact(dst), r.Status)
+		return fmt.Errorf("PUT %s: %s", Redact(dst), r.Status)
 	}
 	return nil
 }
@@ -79,10 +79,20 @@ func Upload(ctx context.Context, src, dst string) error {
 func clean(err error) error {
 	var ue *url.Error
 	if errors.As(err, &ue) {
-		ue.URL = redact(ue.URL)
+		ue.URL = Redact(ue.URL)
 	}
 	return err
 }
 
-// redact drops the query string: presigned URLs carry the signature there.
-func redact(u string) string { s, _, _ := strings.Cut(u, "?"); return s }
+var userinfo = regexp.MustCompile(`//.*@`)
+
+// Redact drops the parts of a URL that carry credentials: the query string (the signature of a
+// presigned URL) and user:password@.
+func Redact(u string) string {
+	s, _, _ := strings.Cut(u, "?")
+	if p, err := url.Parse(s); err == nil {
+		p.User = nil
+		return p.String()
+	}
+	return userinfo.ReplaceAllString(s, "//") // no telling where the password ends: up to the last @
+}
