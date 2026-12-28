@@ -107,6 +107,11 @@ func execJob(dir string) (int, string) {
 
 	work := filepath.Join(dir, "work")
 	os.MkdirAll(work, 0o755)
+	root, err := os.OpenRoot(work) // before the script runs: it can replace the directory
+	if err != nil {
+		return 1, err.Error()
+	}
+	defer root.Close()
 	// TMPDIR is short on purpose: multiprocessing puts unix sockets there, and their path
 	// cannot exceed 104 bytes, which a directory under the job dir easily does.
 	tmp := tmpDir(dir)
@@ -116,12 +121,8 @@ func execJob(dir string) (int, string) {
 	}
 	defer os.RemoveAll(tmp)
 	for _, in := range s.Inputs {
-		p, err := artifact.Path(work, in.Path)
-		if err == nil {
-			say("input %s", in.Path)
-			err = artifact.Download(ctx, in.URL, p)
-		}
-		if err != nil {
+		say("input %s", in.Path)
+		if err := artifact.Download(ctx, in.URL, root, in.Path); err != nil {
 			return end(ctx, terminated.Load(), 1, "input: "+err.Error())
 		}
 	}
@@ -226,12 +227,8 @@ wait:
 		return 1, werr.Error()
 	}
 	for _, o := range s.Outputs {
-		p, err := artifact.Path(work, o.Path)
-		if err == nil {
-			say("output %s", o.Path)
-			err = artifact.Upload(ctx, p, o.URL)
-		}
-		if err != nil {
+		say("output %s", o.Path)
+		if err := artifact.Upload(ctx, root, o.Path, o.URL); err != nil {
 			return end(ctx, terminated.Load(), 1, "output: "+err.Error())
 		}
 	}
