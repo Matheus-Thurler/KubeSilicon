@@ -8,8 +8,32 @@ permissions:
 jobs:
   release-please:
     runs-on: ubuntu-latest
+    outputs:
+      created: ${{ steps.release.outputs.release_created }}
+      tag: ${{ steps.release.outputs.tag_name }}
     steps:
       - uses: googleapis/release-please-action@v4
+        id: release
         with:
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
+  # Here and not in a workflow of its own: a release made with GITHUB_TOKEN triggers no other one.
+  binaries:
+    needs: release-please
+    if: needs.release-please.outputs.created == 'true'
+    runs-on: macos-latest # Apple Silicon; vz needs cgo and the macOS SDK
+    permissions: { contents: write }
+    env:
+      TAG: ${{ needs.release-please.outputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with: # -version comes from the git tag
+          ref: ${{ needs.release-please.outputs.tag }}
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with: { go-version-file: go.mod }
+      - run: make dist TAG="$TAG"
+      - run: test "$(bin/kubesilicond -version)" = "$TAG"
+      - run: codesign -d --entitlements - bin/kubesilicond 2>&1 | grep com.apple.security.virtualization
+      - run: gh release upload "$TAG" bin/dist/* --clobber # a re-run replaces what the first one uploaded
