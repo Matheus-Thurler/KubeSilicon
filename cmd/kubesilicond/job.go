@@ -172,8 +172,8 @@ func exitPhase(code int, msg string) string {
 // leaves behind.
 func removeJob(dir string) error {
 	killStale(dir)
-	os.RemoveAll(tmpDir(dir))
-	return os.RemoveAll(dir)
+	removeTree(tmpDir(dir))
+	return removeTree(dir)
 }
 
 func attempts(u *unstructured.Unstructured) int {
