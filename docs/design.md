@@ -49,11 +49,13 @@ The daemon starts `kubesilicond launch ...` with `Setsid`, writes its pid to `<v
 
 Each VM directory has a `uid` file with the UID of its object. On start, after the informer has synced, the daemon removes every directory whose object is gone or has another UID (deleted and recreated while the daemon was down), shutting its launcher down first. That can take up to ~25 s per VM, because the guest gets the chance to shut down cleanly.
 
+Seen from another cluster, every VM is an orphan. So `~/.kubesilicon/cluster` holds the UID of the `kube-system` namespace, and the daemon refuses to start when it differs and the directory still holds VMs or jobs. State from a version without that file is accepted when at least one of its objects, with the same UID, is in the cluster.
+
 `hack/agent.sh` installs a LaunchAgent (`RunAtLoad`, `KeepAlive`, `AbandonProcessGroup`) that runs a copy of the daemon from `~/.kubesilicon/bin`, so launchd does not need access to the checkout (macOS protects `~/Documents`). `AbandonProcessGroup` plus the launchers' own session keep VMs alive when the agent is restarted or removed.
 
 ### DNS
 
-The daemon applies (server-side apply) a headless Service without selector and an EndpointSlice with the VM IP. The IP is added when the VM gets an address and removed when it stops. Both objects carry an ownerReference to the SiliconVM.
+The daemon applies (server-side apply) a headless Service without selector and an EndpointSlice with the VM IP. The IP is added when the VM gets an address and removed when it stops. Its `ready` follows the `Ready` condition, so the name resolves only while the guest answers on `spec.readinessPort`. Both objects carry an ownerReference to the SiliconVM. A Service of that name that does not belong to the VM is left alone, and the VM gets no DNS name.
 
 Guest hostname is `<name>-<first 8 chars of the UID>`. The VM IP comes from the macOS NAT DHCP leases (`/var/db/dhcpd_leases`), matched by hostname. A unique hostname is what keeps stale leases of other VMs out (see [validation](validation.md)).
 
@@ -86,7 +88,7 @@ Goal: Kubeflow steps and training jobs in the local kind cluster use the Mac GPU
 | API | New kind `SiliconJob` in `kubesilicon.io/v1`, handled by the same `kubesilicond` |
 | Execution | Native process in a per-job Python environment (venv/uv). Dependencies declared in the object. No container, because a Linux container loses the GPU |
 | Isolation | Per-job work directory plus `sandbox-exec` limiting writes to it. Runs as the user. Dedicated macOS user is the fallback |
-| Data | The daemon downloads inputs from the Kubeflow object store (MinIO) before the job and uploads outputs after. User code only sees local files and never gets credentials |
+| Data | The runner downloads inputs before the job and uploads outputs after, through presigned URLs. User code only sees local files and never gets credentials |
 
 ### Mapping to the current code
 
@@ -99,9 +101,9 @@ Goal: Kubeflow steps and training jobs in the local kind cluster use the Mac GPU
 | Launcher | `launch.go` owns one VM | New `runjob.go`: sets up the work dir, runs the command, writes `exit` and `job.log` |
 | Orphans | `cleanup.go` scans `vms/` | Same pass for `jobs/`, with the UID file check |
 | Client | `kubesilicon ip/ssh/console` | Add `kubesilicon logs <job>` that reads `job.log`; `cancel` is `spec.running: false` |
-| Python env | none | `internal/pyenv`: create venv with `uv`, shared wheel cache |
+| Python env | none | `runjob.go` creates the venv with `uv`, which shares its wheel cache |
 | Sandbox | none | `internal/sandbox`: builds the `sandbox-exec` profile behind a small interface |
-| Artifacts | none | `internal/artifact`: MinIO download and upload using the cluster Secret |
+| Artifacts | none | `internal/artifact`: GET and PUT on presigned URLs, never outside the work directory |
 
 ### Status
 
@@ -115,7 +117,7 @@ Known gaps: `kfp-metadata-writer` has no arm64 image, so it is scaled to 0 (no l
 
 1. **Minimal `SiliconJob`.** Runs a command, writes `status` and `job.log`. Proves PyTorch MPS works end to end. Validate here that the Metal device is reachable from a detached process.
 2. **Environment and isolation.** `uv` venv per job, wheel cache, `sandbox-exec` profile, timeout (default set) and cancel. Validate that the profile still allows Metal.
-3. **Artifacts and Kubeflow.** MinIO in and out, a Kubeflow pipeline component that creates the `SiliconJob`, `make kind-kubeflow` with a `kindest/node` image the Kubeflow release supports.
+3. **Artifacts and Kubeflow.** Presigned URLs in and out, a Kubeflow pipeline component that creates the `SiliconJob`, `hack/kind-kubeflow.sh` with a `kindest/node` image the Kubeflow release supports.
 4. **Hardening.** Done: `nice`, a queue in creation order, jobs in parallel when their `spec.memory` fits in the memory available, and a per-job limit (`internal/mem` reads the physical footprint, which includes Metal allocations; RSS does not). Not done: pause the queue, optional `runtime: torch-mps | mlx`, then a Virtual Kubelet node or the homelab cluster.
 
 ### Risks and mitigations
@@ -124,11 +126,11 @@ Known gaps: `kfp-metadata-writer` has no arm64 image, so it is scaled to 0 (no l
 |---|---|---|
 | `sandbox-exec` is deprecated | Keep it behind `internal/sandbox`; fall back to a dedicated macOS user. Re-test on each macOS update | 2 |
 | Ops without MPS fall back to CPU | `PYTORCH_ENABLE_MPS_FALLBACK=1` by default, log when it happens, offer MLX | 1-2 |
-| Docker Desktop memory is small (3.8 GB seen) | `make` checks the Docker memory and warns below 12 GB | 1 |
-| Kubeflow needs an older k8s than latest | `make kind-kubeflow` pins the node image; `-context` stays required | 3 |
+| Docker Desktop memory is small (3.8 GB seen) | The README asks for 12 GB; nothing checks it | 1 |
+| Kubeflow needs an older k8s than latest | `hack/kind-kubeflow.sh` pins the node image; `-context` stays required | 3 |
 | Job competes with the desktop | GPU queue of 1, low `nice`, memory limit, pause | 4 |
 | Hung or orphan job | Mandatory default timeout, `cancel`, orphan cleanup at daemon start | 2-4 |
-| MinIO credentials | Daemon reads the Secret; user code never sees it | 3 |
+| Object store credentials | Never on the Mac: a pod creates the presigned URLs | 3 |
 | Slow per-job environments | Shared `uv` wheel cache | 2 |
 | Daemon dies with a job running | One process per job, adopted again at start (same as VMs) | 1-2 |
 | Pipelines written for x86 or CUDA | Document that jobs use macOS arm64 wheels | 3 |
@@ -142,8 +144,7 @@ Known gaps: `kfp-metadata-writer` has no arm64 image, so it is scaled to 0 (no l
 
 ## Known limits
 
-- One state directory per cluster. `kubesilicond` treats every directory under `~/.kubesilicon/vms` and `jobs` that has no object in *its* cluster as an orphan and removes it. Two daemons on different clusters must use different `-root` values.
-
+- One state directory per cluster (see [Orphans](#orphans-and-the-launchagent)). Two daemons on different clusters must use different `-root` values.
 - Four VM workers: that many simultaneous large downloads delay the others.
 - With `restartPolicy: Never` a daemon restart still boots a VM whose launcher died while the daemon was away (a Mac reboot relies on this). A guest that shut itself down stays stopped.
 - The Service has no ports (headless, name resolution only).
