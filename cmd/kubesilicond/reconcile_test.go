@@ -487,3 +487,53 @@ func TestReconcileKeepsStateWhenTheClusterChanged(t *testing.T) {
 		}
 	}
 }
+
+// v0.5.1 published a slice for the VM even when the Service of that name was someone else's, and part
+// of that Service's traffic went to the VM. The slice is the VM's, so it is emptied.
+func TestSyncDNSEmptiesASliceOnSomeoneElsesService(t *testing.T) {
+	d, api, _ := vmFixture(t, map[string]any{"running": true})
+	tracker := d.c.(*fake.FakeDynamicClient).Tracker()
+	for _, o := range []struct {
+		gvr schema.GroupVersionResource
+		obj map[string]any
+	}{
+		{svcGVR, map[string]any{"apiVersion": "v1", "kind": "Service", "metadata": map[string]any{"name": "v", "namespace": "default"}}},
+		{sliceGVR, map[string]any{"apiVersion": "discovery.k8s.io/v1", "kind": "EndpointSlice", "metadata": map[string]any{"name": "v", "namespace": "default",
+			"ownerReferences": []any{map[string]any{"kind": "SiliconVM", "name": "v"}}}}},
+	} {
+		if err := tracker.Create(o.gvr, &unstructured.Unstructured{Object: o.obj}, "default"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	u, _ := api.Get(context.Background(), "v", metav1.GetOptions{})
+	if err := d.syncDNS(context.Background(), u, "192.168.64.9", true); err == nil {
+		t.Error("no error for a Service of someone else")
+	}
+	if n := patches(d.c, "services"); n != 0 {
+		t.Errorf("%d patches of the Service", n)
+	}
+	sent := ""
+	for _, a := range d.c.(*fake.FakeDynamicClient).Actions() {
+		if p, ok := a.(ktest.PatchAction); ok && a.GetResource() == sliceGVR {
+			sent = string(p.GetPatch())
+		}
+	}
+	if !strings.Contains(sent, `"endpoints":[]`) {
+		t.Errorf("slice: %q, want no endpoints", sent)
+	}
+}
+
+// Not knowing whose Service it is, is not a reason to send its traffic to the VM.
+func TestSyncDNSWaitsWhenTheServiceCannotBeRead(t *testing.T) {
+	d, api, _ := vmFixture(t, map[string]any{"running": true})
+	d.c.(*fake.FakeDynamicClient).PrependReactor("get", "services", func(ktest.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.NewServiceUnavailable("down")
+	})
+	u, _ := api.Get(context.Background(), "v", metav1.GetOptions{})
+	if err := d.syncDNS(context.Background(), u, "192.168.64.9", true); err == nil {
+		t.Error("no error")
+	}
+	if n := patches(d.c, "services") + patches(d.c, "endpointslices"); n != 0 {
+		t.Errorf("%d patches", n)
+	}
+}
