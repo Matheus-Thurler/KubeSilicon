@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"syscall"
 
@@ -33,8 +34,14 @@ func main() {
 	ns := flag.String("n", "", "namespace (default: the one of the context)")
 	user := flag.String("l", "ubuntu", "ssh user")
 	root := flag.String("root", filepath.Join(os.Getenv("HOME"), ".kubesilicon"), "state directory of kubesilicond")
+	version := flag.Bool("version", false, "print the version and exit")
 	flag.Usage = func() { fmt.Fprint(os.Stderr, usage); flag.PrintDefaults() }
 	flag.Parse()
+	if *version {
+		bi, _ := debug.ReadBuildInfo() // go build stamps the git tag or commit
+		fmt.Println(bi.Main.Version)
+		return
+	}
 	args := flag.Args()
 	if len(args) < 2 || *kctx == "" {
 		flag.Usage()
