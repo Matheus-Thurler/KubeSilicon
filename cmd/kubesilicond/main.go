@@ -132,6 +132,13 @@ func main() {
 		log.Fatal("stopped before the first list of SiliconVMs and SiliconJobs")
 	}
 	d.jstore = jinf.GetStore()
+	system, err := c.Resource(nsGVR).Get(ctx, "kube-system", metav1.GetOptions{})
+	if err != nil {
+		log.Fatalf("cannot identify the cluster (apply config/rbac/daemon.yaml again after an upgrade): %v", err)
+	}
+	if err := d.claim(string(system.GetUID()), inf.GetStore(), d.jstore); err != nil {
+		log.Fatal(err)
+	}
 	d.cleanup(inf.GetStore())
 	d.cleanupJobs(d.jstore)
 	go d.runJobs()
