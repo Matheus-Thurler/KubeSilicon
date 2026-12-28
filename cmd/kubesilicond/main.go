@@ -198,6 +198,8 @@ func (d *daemon) runVMs(ctx context.Context) {
 		}
 		after, err := d.reconcile(ctx, k)
 		switch {
+		case err == errOtherCluster:
+			log.Fatal(err) // the VMs and jobs keep running; the next start says what to do (claim)
 		case err != nil:
 			log.Printf("%s: %v", k, err)
 			d.q.AddRateLimited(k)
@@ -220,6 +222,8 @@ func (d *daemon) runJobs() {
 		}
 		after, err := d.reconcileJob(context.Background(), k)
 		switch {
+		case err == errOtherCluster:
+			log.Fatal(err)
 		case err != nil:
 			log.Printf("job %s: %v", k, err)
 			d.jq.AddRateLimited(k)
@@ -241,6 +245,9 @@ func (d *daemon) reconcile(ctx context.Context, key string) (time.Duration, erro
 	api := d.c.Resource(gvr).Namespace(ns)
 	u, err := api.Get(ctx, name, metav1.GetOptions{})
 	if errors.IsNotFound(err) {
+		if err := d.checkCluster(ctx); err != nil {
+			return 0, err
+		}
 		d.stop(key)
 		return 0, os.RemoveAll(d.dir(key))
 	}

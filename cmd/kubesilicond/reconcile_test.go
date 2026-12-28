@@ -32,10 +32,16 @@ func jobFixture(t *testing.T, spec map[string]any, run *proc) (*daemon, dynamic.
 		"metadata": map[string]any{"name": "j", "namespace": "default", "uid": "u1"},
 		"spec":     spec,
 	}}
-	c := fake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{jobGVR: "SiliconJobList"}, u)
+	c := fake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{jobGVR: "SiliconJobList"}, u, kubeSystem("here"))
 	d := &daemon{c: c, root: t.TempDir(), jobs: map[string]*proc{}, jstore: cache.NewStore(cache.MetaNamespaceKeyFunc),
 		runner: func(string) (*proc, error) { return run, nil }}
+	os.WriteFile(filepath.Join(d.root, "cluster"), []byte("here"), 0o644)
 	return d, c.Resource(jobGVR).Namespace("default"), d.jobDir("default/j")
+}
+
+func kubeSystem(uid string) *unstructured.Unstructured {
+	return &unstructured.Unstructured{Object: map[string]any{"apiVersion": "v1", "kind": "Namespace",
+		"metadata": map[string]any{"name": "kube-system", "uid": uid}}}
 }
 
 func status(t *testing.T, api dynamic.ResourceInterface) map[string]any {
@@ -175,8 +181,9 @@ func vmFixture(t *testing.T, spec map[string]any) (*daemon, dynamic.ResourceInte
 		"metadata": map[string]any{"name": "v", "namespace": "default", "uid": "6f3a1c2e-1f00-4c00-9a00-000000000000"},
 		"spec":     spec,
 	}}
-	c := fake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{gvr: "SiliconVMList"}, u)
+	c := fake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{gvr: "SiliconVMList"}, u, kubeSystem("here"))
 	d := &daemon{c: c, root: t.TempDir(), vms: map[string]*proc{}, hold: map[string]hold{}}
+	os.WriteFile(filepath.Join(d.root, "cluster"), []byte("here"), 0o644)
 	return d, c.Resource(gvr).Namespace("default"), d.dir("default/v")
 }
 
@@ -444,5 +451,39 @@ func TestReconcileFailedProvisionWaitsForItsRetry(t *testing.T) {
 	}
 	if hits != 2 {
 		t.Errorf("%d downloads after a change to the spec, want 2: it does not wait", hits)
+	}
+}
+
+// A cluster recreated behind the same address, with the daemon running, has none of the objects. That
+// is not the user deleting them, and the disk of a VM goes with its object.
+func TestReconcileKeepsStateWhenTheClusterChanged(t *testing.T) {
+	vms, _, vmDir := vmFixture(t, map[string]any{"running": true})
+	jobs, _, jobDir := jobFixture(t, map[string]any{"script": "x"}, nil)
+	for _, c := range []struct {
+		d    *daemon
+		gvr  schema.GroupVersionResource
+		name string
+		dir  string
+		pass func(context.Context, string) (time.Duration, error)
+	}{{vms, gvr, "v", vmDir, vms.reconcile}, {jobs, jobGVR, "j", jobDir, jobs.reconcileJob}} {
+		ctx, tracker := context.Background(), c.d.c.(*fake.FakeDynamicClient).Tracker()
+		os.MkdirAll(c.dir, 0o755)
+		if err := tracker.Delete(c.gvr, "default", c.name); err != nil {
+			t.Fatal(err)
+		}
+		tracker.Update(nsGVR, kubeSystem("another"), "")
+		if _, err := c.pass(ctx, "default/"+c.name); err != errOtherCluster {
+			t.Errorf("%s: %v", c.gvr.Resource, err)
+		}
+		if _, err := os.Stat(c.dir); err != nil {
+			t.Errorf("%s: state removed: %v", c.gvr.Resource, err)
+		}
+		tracker.Update(nsGVR, kubeSystem("here"), "")
+		if _, err := c.pass(ctx, "default/"+c.name); err != nil {
+			t.Errorf("%s: %v", c.gvr.Resource, err)
+		}
+		if _, err := os.Stat(c.dir); err == nil {
+			t.Errorf("%s: state kept after the object was deleted", c.gvr.Resource)
+		}
 	}
 }

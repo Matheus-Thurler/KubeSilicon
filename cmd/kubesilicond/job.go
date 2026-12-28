@@ -40,6 +40,9 @@ func (d *daemon) reconcileJob(ctx context.Context, key string) (time.Duration, e
 	dir := d.jobDir(key)
 	u, err := api.Get(ctx, name, metav1.GetOptions{})
 	if errors.IsNotFound(err) {
+		if err := d.checkCluster(ctx); err != nil {
+			return 0, err
+		}
 		d.stopJob(key)
 		return 0, removeJob(dir)
 	}
