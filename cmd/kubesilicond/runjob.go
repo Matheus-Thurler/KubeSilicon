@@ -79,7 +79,10 @@ func gib(b uint64) string { return strconv.FormatFloat(float64(b)/(1<<30), 'f', 
 // It always ends by writing <dir>/exit as "<code> <message>"; the daemon turns that into status.
 func runjob(dir string) {
 	code, msg := execJob(dir)
-	os.WriteFile(filepath.Join(dir, "exit"), []byte(fmt.Sprintf("%d %s", code, msg)), 0o644)
+	// Renamed into place: the daemon may read it at any moment.
+	exit := filepath.Join(dir, "exit")
+	os.WriteFile(exit+".part", []byte(fmt.Sprintf("%d %s", code, msg)), 0o644)
+	os.Rename(exit+".part", exit)
 }
 
 func execJob(dir string) (int, string) {
@@ -228,6 +231,8 @@ wait:
 			}
 		}
 	}
+	// Whatever the script left in the background.
+	syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 	if peak > 0 { // a job shorter than one sample has no number worth printing
 		say("peak memory %s", gib(peak))
 	}

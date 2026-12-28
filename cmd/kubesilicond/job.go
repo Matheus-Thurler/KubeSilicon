@@ -60,6 +60,7 @@ func (d *daemon) reconcileJob(ctx context.Context, key string) (time.Duration, e
 	}
 
 	if code, msg, done := readExit(dir); done { // terminal
+		os.RemoveAll(filepath.Join(dir, "venv")) // hundreds of MB; work/ stays, it may hold files no output sent
 		return 0, d.setJobStatusN(ctx, api, u, exitPhase(code, msg), msg, attempts(u), code)
 	}
 
@@ -71,6 +72,12 @@ func (d *daemon) reconcileJob(ctx context.Context, key string) (time.Duration, e
 	}
 
 	p := d.lookupJob(key)
+	if p == nil || !p.alive() {
+		// It may have ended since the look above: that is a result, not an interruption.
+		if _, _, done := readExit(dir); done {
+			return time.Millisecond, nil
+		}
+	}
 	ph, _, _ := unstructured.NestedString(u.Object, "status", "phase")
 	switch {
 	case p == nil && isFinal(u):
