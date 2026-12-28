@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -33,8 +34,11 @@ func launch(args []string) {
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
 
+	exit := filepath.Join(filepath.Dir(c.Disk), exitFile)
 	v, err := vm.Start(c)
 	if err != nil {
+		// For status.message; the framework's errors span several lines.
+		os.WriteFile(exit, []byte(exitError+": "+strings.Join(strings.Fields(err.Error()), " ")), 0o644)
 		log.Fatal(err)
 	}
 	select {
@@ -45,7 +49,7 @@ func launch(args []string) {
 		if v.Failed {
 			how = exitError
 		}
-		if err := os.WriteFile(filepath.Join(filepath.Dir(c.Disk), exitFile), []byte(how), 0o644); err != nil {
+		if err := os.WriteFile(exit, []byte(how), 0o644); err != nil {
 			log.Print(err)
 		}
 	}

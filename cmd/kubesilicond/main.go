@@ -313,7 +313,7 @@ func (d *daemon) provision(ctx context.Context, key string, u *unstructured.Unst
 	if err != nil {
 		return nil, err
 	}
-	mem, err := quantity(spec, 2<<30, "memory")
+	mem, err := memory(spec)
 	if err != nil {
 		return nil, err
 	}
@@ -349,7 +349,7 @@ func (d *daemon) provision(ctx context.Context, key string, u *unstructured.Unst
 	forget(dir, exitFile, deadFile)
 	return spawnVM(dir, vm.Config{
 		Disk: disk, Seed: iso, EFIVars: filepath.Join(dir, "efivars"), Console: filepath.Join(dir, "console.log"), Sock: filepath.Join(dir, "console.sock"),
-		CPUs: uint(cpu), MemBytes: uint64(mem), Nested: nested,
+		CPUs: uint(cpu), MemBytes: mem, Nested: nested,
 	})
 }
 
@@ -407,8 +407,10 @@ func (d *daemon) setStatus(ctx context.Context, api dynamic.ResourceInterface, u
 	if err := unstructured.SetNestedField(u.Object, st, "status"); err != nil {
 		return err
 	}
-	if _, err := api.UpdateStatus(ctx, u, metav1.UpdateOptions{}); err != nil {
+	if u, err := api.UpdateStatus(ctx, u, metav1.UpdateOptions{}); err != nil {
 		return err
+	} else {
+		obj.SetResourceVersion(u.GetResourceVersion())
 	}
 	obj.Object["status"] = st
 	return nil
@@ -464,4 +466,11 @@ func remove(s []string, v string) []string {
 		}
 	}
 	return out
+}
+
+// memory is spec.memory rounded down to a whole MiB, the unit Virtualization.framework takes: 1G is
+// a valid quantity and is not one.
+func memory(spec map[string]any) (uint64, error) {
+	q, err := quantity(spec, 2<<30, "memory")
+	return uint64(q) >> 20 << 20, err
 }

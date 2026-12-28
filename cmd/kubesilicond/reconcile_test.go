@@ -8,10 +8,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -215,6 +217,40 @@ func TestReconcileVMRepublishesDNS(t *testing.T) {
 	}
 }
 
+// strictVersions makes the fake cluster refuse a status update with a stale resourceVersion, as a
+// real API server does.
+func strictVersions(c dynamic.Interface) {
+	version := 1
+	f := c.(*fake.FakeDynamicClient)
+	f.PrependReactor("update", "siliconvms", func(a ktest.Action) (bool, runtime.Object, error) {
+		u := a.(ktest.UpdateAction).GetObject().(*unstructured.Unstructured)
+		if v := u.GetResourceVersion(); v != strconv.Itoa(version) {
+			return true, nil, errors.NewConflict(gvr.GroupResource(), u.GetName(), fmt.Errorf("stale version %s", v))
+		}
+		version++
+		u = u.DeepCopy()
+		u.SetResourceVersion(strconv.Itoa(version))
+		return true, u, f.Tracker().Update(gvr, u, u.GetNamespace())
+	})
+}
+
+// The second write of a pass has to go out with the version the first one returned.
+func TestReconcileWritesTwiceInOnePass(t *testing.T) {
+	d, api, _ := vmFixture(t, map[string]any{"running": true})
+	u, _ := api.Get(context.Background(), "v", metav1.GetOptions{})
+	u.SetResourceVersion("1")
+	if err := d.c.(*fake.FakeDynamicClient).Tracker().Update(gvr, u, "default"); err != nil {
+		t.Fatal(err)
+	}
+	strictVersions(d.c)
+	if _, err := d.reconcile(context.Background(), "default/v"); err != nil {
+		t.Fatal(err)
+	}
+	if phase, _ := vmPhase(t, api); phase != "Failed" {
+		t.Fatalf("%s after a provision that cannot work, want Failed", phase)
+	}
+}
+
 // Deleting the VM is how a user stops a download that is stuck or was a mistake.
 func TestReconcileStopsDownloadOfDeletedVM(t *testing.T) {
 	started := make(chan struct{}, 1)
@@ -282,6 +318,44 @@ func TestSyncDNSFollowsReady(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// The reason a VM does not start used to be only in a file on the Mac.
+func TestLauncherErrorReachesStatus(t *testing.T) {
+	if dir := os.Getenv("KUBESILICON_TEST_LAUNCH"); dir != "" { // the launcher, in its own process
+		launch([]string{"-disk", filepath.Join(dir, "disk.raw"), "-efi", filepath.Join(dir, "missing", "efivars")})
+		return
+	}
+	d, api, dir := vmFixture(t, map[string]any{"running": true})
+	os.MkdirAll(dir, 0o755)
+	c := exec.Command(os.Args[0], "-test.run=TestLauncherErrorReachesStatus")
+	c.Env = append(os.Environ(), "KUBESILICON_TEST_LAUNCH="+dir)
+	out, err := c.CombinedOutput()
+	if err == nil {
+		t.Fatalf("control: the launcher started a VM: %s", out)
+	}
+	if _, err := d.reconcile(context.Background(), "default/v"); err != nil {
+		t.Fatal(err)
+	}
+	u, _ := api.Get(context.Background(), "v", metav1.GetOptions{})
+	phase, _, _ := unstructured.NestedString(u.Object, "status", "phase")
+	msg, _, _ := unstructured.NestedString(u.Object, "status", "message")
+	reason := strings.Join(strings.Fields(string(out))[2:], " ") // what log.Fatal printed after the time, on one line
+	if phase != "Stopped" || !strings.Contains(msg, reason) {
+		t.Errorf("%s %q, want the reason %q", phase, msg, reason)
+	}
+}
+
+// Virtualization.framework takes whole MiB only; Kubernetes quantities such as 1G are not.
+func TestMemory(t *testing.T) {
+	for in, want := range map[string]uint64{"": 2 << 30, "1Gi": 1 << 30, "1G": 953 << 20, "1500M": 1430 << 20} {
+		if got, err := memory(map[string]any{"memory": in}); err != nil || got != want {
+			t.Errorf("%q: %d, %v; want %d", in, got, err, want)
+		}
+	}
+	if _, err := memory(map[string]any{"memory": "lots"}); err == nil {
+		t.Error("not a quantity: accepted")
 	}
 }
 
