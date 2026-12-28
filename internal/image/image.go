@@ -105,7 +105,8 @@ func probe(path string) (string, error) {
 var client = &http.Client{Timeout: time.Hour}
 
 func fetch(ctx context.Context, url, sum, cacheDir string) (string, error) {
-	p := filepath.Join(cacheDir, fmt.Sprintf("%x", sha256.Sum256([]byte(url+sum)))[:16])
+	// The line break keeps url and sum apart in the key: a URL that ends in a checksum is not a pinned one.
+	p := filepath.Join(cacheDir, fmt.Sprintf("%x", sha256.Sum256([]byte(url+"\n"+sum)))[:16])
 	if _, err := os.Stat(p); err == nil {
 		return p, nil
 	}

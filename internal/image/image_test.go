@@ -87,3 +87,29 @@ func TestFetchChecksum(t *testing.T) {
 		t.Fatalf("cached %q", b)
 	}
 }
+
+// Joined with nothing in between, the URL "U"+sum without a checksum had the cache key of "U" with it,
+// so an image nobody checked was used for a VM that pins one.
+func TestFetchChecksumNotBypassedByCache(t *testing.T) {
+	good := []byte("good")
+	sum := fmt.Sprintf("%x", sha256.Sum256(good))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, sum) {
+			w.Write([]byte("evil"))
+			return
+		}
+		w.Write(good)
+	}))
+	defer srv.Close()
+	cache := t.TempDir()
+	if _, err := fetch(t.Context(), srv.URL+"/img"+sum, "", cache); err != nil {
+		t.Fatal(err)
+	}
+	p, err := fetch(t.Context(), srv.URL+"/img", sum, cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(p); string(b) != "good" {
+		t.Fatalf("a VM with spec.disk.sha256 got %q", b)
+	}
+}
