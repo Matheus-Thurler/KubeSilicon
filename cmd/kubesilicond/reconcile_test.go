@@ -3,11 +3,14 @@ package main
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -209,6 +212,33 @@ func TestReconcileVMRepublishesDNS(t *testing.T) {
 		if n := patches(d.c, r); n != 2 {
 			t.Errorf("%d patches on %s, want one per pass", n, r)
 		}
+	}
+}
+
+// Deleting the VM is how a user stops a download that is stuck or was a mistake.
+func TestReconcileStopsDownloadOfDeletedVM(t *testing.T) {
+	started := make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		started <- struct{}{}
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+	defer srv.CloseClientConnections()
+	d, api, _ := vmFixture(t, map[string]any{"running": true, "disk": map[string]any{"source": srv.URL}})
+	os.Mkdir(filepath.Join(d.root, "cache"), 0o755)
+	done := make(chan error, 1)
+	go func() { _, err := d.reconcile(context.Background(), "default/v"); done <- err }()
+	<-started
+	if err := api.Delete(context.Background(), "v", metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(8 * time.Second):
+		t.Fatal("still downloading for a VM that is gone")
 	}
 }
 

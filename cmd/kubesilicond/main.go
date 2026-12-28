@@ -245,8 +245,13 @@ func (d *daemon) reconcile(ctx context.Context, key string) (time.Duration, erro
 		if err := d.setStatus(ctx, api, u, "Provisioning", "", "", false); err != nil {
 			return 0, err
 		}
-		nr, err := d.provision(key, u)
+		wanted, cancel := whileWanted(ctx, api, name)
+		defer cancel()
+		nr, err := d.provision(wanted, key, u)
 		if err != nil {
+			if wanted.Err() != nil { // deleted or stopped meanwhile: the next pass sees it
+				return time.Millisecond, nil
+			}
 			return 30 * time.Second, d.setStatus(ctx, api, u, "Failed", "", err.Error(), false)
 		}
 		d.mu.Lock()
@@ -270,7 +275,35 @@ func (d *daemon) reconcile(ctx context.Context, key string) (time.Duration, erro
 	return next, d.setStatus(ctx, api, u, "Running", ip, "", ready)
 }
 
-func (d *daemon) provision(key string, u *unstructured.Unstructured) (*proc, error) {
+// whileWanted returns a context that ends when the VM is deleted or stopped, so that a long image
+// download does not go on for nothing. The queue holds back the VM's events during the pass, hence
+// the polling.
+func whileWanted(ctx context.Context, api dynamic.ResourceInterface, name string) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(ctx)
+	go func() {
+		defer cancel()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(3 * time.Second):
+			}
+			u, err := api.Get(ctx, name, metav1.GetOptions{})
+			if errors.IsNotFound(err) {
+				return
+			}
+			if err != nil {
+				continue
+			}
+			if running, _, _ := unstructured.NestedBool(u.Object, "spec", "running"); !running || u.GetDeletionTimestamp() != nil {
+				return
+			}
+		}
+	}()
+	return ctx, cancel
+}
+
+func (d *daemon) provision(ctx context.Context, key string, u *unstructured.Unstructured) (*proc, error) {
 	spec, _ := u.Object["spec"].(map[string]any)
 	src, _, _ := unstructured.NestedString(spec, "disk", "source")
 	if src == "" {
@@ -304,7 +337,7 @@ func (d *daemon) provision(key string, u *unstructured.Unstructured) (*proc, err
 	disk := filepath.Join(dir, "disk.raw")
 	if _, err := os.Stat(disk); err != nil { // the disk persists across stop/start
 		sum, _, _ := unstructured.NestedString(spec, "disk", "sha256")
-		if err := image.Disk(src, sum, filepath.Join(d.root, "cache"), filepath.Join(d.root, "images"), disk, size); err != nil {
+		if err := image.Disk(ctx, src, sum, filepath.Join(d.root, "cache"), filepath.Join(d.root, "images"), disk, size); err != nil {
 			os.Remove(disk)
 			return nil, err
 		}
